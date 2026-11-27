@@ -41,7 +41,15 @@ Engineering record for **K2-Horizon 4B Q4_K_M** (36-layer dense transformer, 5.0
   - Native `f16` KV cache beats `q8_0` KV across all depths `0..16384` (**`17.55`** vs coalesced **`14.06 tok/s`** at 16k via PR `#30792`; exact `PPL = 2.5997 +/- 0.04012`).
   - **Report:** [k2-horizon/2026-11-18-k2-horizon-4b-optimization.md](k2-horizon/2026-11-18-k2-horizon-4b-optimization.md).
 
-### 4. Future Architectural Campaigns
+### 4. [`audio-cpp/`](audio-cpp/) (Edge TTS Optimization Complete)
+Engineering record for upstream `audio.cpp` CUDA acceleration on Jetson AGX Xavier (`sm_72`, CUDA 11.4), covering **VieNeu-TTS v3 Turbo** (`vieneu_v3_turbo`) and **Qwen3-TTS 0.6B Base** (`qwen3_tts`):
+- **Milestone Reached:**
+  - **VieNeu-TTS v3 Turbo:** `1,235.49 -> 769.62 ms` warm greedy median (**`8.771x RT`**, peak `8.889x RT`, **1.605x** speedup, `SNR=44.9dB`, `corr=0.999984`, `dur_diff=0.0s`; `20.23 W` active, `0.433 audio-s/J`).
+  - **Qwen3-TTS 0.6B Base:** `7,700.28 -> 4,112.07 ms` warm greedy median (**`2.101x RT`**, `W4b3` `4,084.70 ms` / `2.115x RT`, peak `2.126x RT`, **1.873x** speedup, `SNR=44.06dB`, `corr=0.99998`, `dur_diff=0.0s`; `30.03 W` active, `0.070 audio-s/J`).
+  - Volta `[700, 750)` unlock, F16 speech decoders & KV + 256B alignment, `fattn-vec` Volta bypass, tiled `im2col`/`col2im-1d` + `ggml_col2im_1d_trim` + vectorized `snake`, 4-acc bit-exact `mul_mat_vec_q8_0_volta_1w`, fused greedy `CodePredictorGraph`, and Unsloth Studio live HTTP verification.
+- **Report:** [audio-cpp/2026-11-27-xavier-audio-cpp-tts-optimization.md](audio-cpp/2026-11-27-xavier-audio-cpp-tts-optimization.md).
+
+### 5. Future Architectural Campaigns
 Future model investigations (e.g., dense architectures like Qwen 2.5 / 3.8 27B, DeepSeek MoE, Gemma, or multimodal models) should create their own subfolder under `findings/<model-architecture>/` following the template and guidelines in [OPTIMIZATION-GUIDE.md](../OPTIMIZATION-GUIDE.md).
 
 ---
