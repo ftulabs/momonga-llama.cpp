@@ -86,12 +86,12 @@ Benchmarks were run with `/home/triph/juicer/bench/audio/run_bench.py` (`llama-s
 - **Prediction vs Measured:** Predicted `-280..-380 ms`; measured **`W4b3-qwen3-greedy`**: **`4,084.70 ms`** (**`2.115x RT`**, `min=4,070.89 ms`), `code_predictor 2,488.94 -> 2,330.34 ms` (`-158.60 ms`, `input_upload 13.41 -> 1.24 ms`, `compute 200.17 -> 174.85 ms`), **`SNR=44.06dB`, `corr=0.99998`, `dur_diff=0.0s`, `108f`**. `W4b3-qwen3-sampled` (`seed=42`) measured `4,274.09 ms` (`2.022x RT`, `108f`, `rms=0.1168`).
 
 ### Wave 4b-4: Qwen3 Streaming Decoder (`windowed` vs `stateful`)
-- `W4b4-qwen3-stream-windowed` (`1+3` fresh procs): **`13,743.96 ms`** synth wall (`0.629x RT`, `decoder=1,454.19 ms`, `108f`, `rms=0.1063`) — **-26.3%** faster than `Q7b` baseline (`18,640.87 ms`, `decoder=3,264.22 ms`).
+- `W4b4-qwen3-stream-windowed` (`1+3` fresh procs): **`13,743.96 ms`** synth wall (`0.629x RT`, `decoder=1,454.19 ms`, `108f`, `rms=0.1063`) -- **-26.3%** faster than `Q7b` baseline (`18,640.87 ms`, `decoder=3,264.22 ms`).
 - `W4b4-qwen3-stream-stateful`: crashed (`rc=-6`) at `mmvf.cu:416: GGML_ASSERT(stride_col_y % 2 == 0) failed`. Default stays `windowed`.
 
 ---
 
-## 4. Negative Results (Closed — Do Not Re-Test)
+## 4. Negative Results (Closed -- Do Not Re-Test)
 
 1. **`mmvq.cu` `blocks_per_row_x % cover == 0` `small_k`:** Regressed Qwen3 by **+373 ms** due to 4x register pressure and `__syncthreads()`.
 2. **`sm_72` `CUBLAS_COMPUTE_32F` default:** Regressed VieNeu by **-63 ms** and shifted audio parity (`SNR=-2.45..-2.86 dB`). Keep `CUBLAS_COMPUTE_16F`.
