@@ -35,6 +35,21 @@ Q4_K_M file, each measured A/B/B/A: 22.25 -> 27.86 tok/s (+25.2%) for +1.67% per
 
 ---
 
+## Qwen4-35B-A3B Optimization (Completed 2026-12-14)
+
+- **Target:** `/mnt/ssd/models/recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf` (`qwen4exp`, 38.54 GB w/ 14.08 GB lazy `Q5_0` `per_layer_token_embd.weight`) + `/mnt/ssd/models/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf` (`K=8` F16 `output.weight.lora_a/b`) + `/mnt/ssd/models/mmproj-Qwen4-35B-A3B-F16.gguf` (899 MB).
+- **Status:** **Completed & Verified in `runbest/run-qwen4-35b-a3b.sh` (port 8088, `MTP=1` optional coding profile).**
+- **Results (`--spec-type none -c 16384 -ub 2048 -b 2048 -t 4 -tb 4 --poll 50 -ctk f16 -ctv f16`, all 3 artifacts attached):**
+  - **Decode (`NPRED=400`, 5 reps):** `18.57` -> **`21.37 tok/s`** (`temp=0.0`, **+15.1%**; `21.64 tok/s` in flag A/B) and `18.51` -> **`21.11 tok/s`** (`temp=0.25`, **+14.0%**); `12,918`-token context decode **`20.43 tok/s`** (**+14.5%**), **0 / 0 graph reallocs**.
+  - **Optional Coding `MTP=1` (`--spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0.40`):** **`24.81 - 25.34 tok/s`** (`acc 0.821-0.828`, `len 2.51-2.55`) at `temp=0.25` coding, at cost of `255.6 tok/s` prefill and `19.01 - 22.44 tok/s` prose.
+  - **Prefill (`cache_prompt=false`):** `572` tok = **`257.46 tok/s`**, `2,387` tok = **`306.09 tok/s`** (`313.97 tok/s`), `9,571` tok = **`311.86 tok/s`** (`319.06 tok/s`, **+23.1%** vs `259.08` QSA baseline), `12,918` tok = **`311.64 tok/s`**; `5.41s` first-prompt cuBLAS init stall eliminated (`rep1` 2k cold `12.9-13.3s -> 7.95s`).
+  - **Vision & ServerBench:** Live F16 vision verified (`54` prompt / `67` completion tokens); `bench/serverbench_eval.py` (`serverbench_coding_sessions.json`, `sudo tegrastats`): `73.05s`, `14,129` gross tok (`193.42` tok/s), `35.42 W`, `2,553.00 J` (`5.53` gross tok/J).
+- **Key Changes:** Auto `cpu_dev` `mmap_support` lazy check (`src/llama-model.cpp`), BF16 `conv2d-dw.cu`, Volta `sm_72` `kv_rows` QSA FlashAttention (`fattn.cu`/`fattn-tile.cuh`/`fattn-mma-f16.cuh`), coalesced small-K `mmvf.cu` for `lora_b`, MoE unfusion + selective `volta_should_halve` (`fusion.cu`/`mmvq.cu`), `concat` 32x32 shared-memory tiled transpose (`concat.cu`, `+12.2%` prefill), Volta FP16 WMMA MoE `Q4_K`/`Q5_K` at `avg_cols >= 48` (`mmq-volta-wmma.cuh`/`mmid-volta.cuh`/`mmid.cu`), eager `cublas_handle()` init (`ggml-cuda.cu`), and `-t 4 -tb 4 --poll 50 -ctk f16 -ctv f16`.
+- **Closed (do not re-test on Qwen4-35B-A3B):** `J=32` WMMA MoE (`4.99 -> 9.03 ms` at `tok=256`), `Q6_K`/`Q8_0` WMMA MoE, `LLAMA_SCHED_PER_SIZE=1` alone for cold cuBLAS stall, `-ub 32` (halves prefill to `108.6 tok/s` with no decode gain), `MTP -n-max 3 -p-min 0.45` (`17.68 tok/s` prose), `-ctk/-ctv q8_0` or `q4_0` at `-c 16384` (both slower than `f16` KV), `draft-vocab-48k.json` (absent).
+- **Report:** `findings/qwen4-35b-a3b/2026-12-14-qwen4-35b-a3b-optimization.md`.
+
+---
+
 ## K2-Horizon 4B Optimization (Completed 2026-11-18)
 
 - **Target:** `/mnt/ssd/models/K2-Horizon-4B-Q4_K_M.gguf` (36-layer dense `k2-horizon`, 5.06B params, grouped RMSNorm, 250k vocab).

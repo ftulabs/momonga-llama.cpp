@@ -40,6 +40,10 @@ dropped, `-ub` becomes a free prefill parameter. Two configurations, both curren
   Full engineering report: `findings/zerank-2/2026-11-10-zerank-2-causal-reranker-optimization.md`.
 
 - **A fourth optimized profile exists as of 2026-11-18: `K2-Horizon-4B-Q4_K_M` (`run-k2-horizon-4b.sh`).**
+- **A fifth optimized profile exists as of 2026-12-14: `Qwen4-35B-A3B` (`run-qwen4-35b-a3b.sh`, port `8088`, model + repair LoRA + F16 vision projector).**
+  - **Headline numbers:** Plain default (`--spec-type none -c 16384 -ub 2048 -b 2048 -t 4 -tb 4 --poll 50 -ctk f16 -ctv f16`): decode `21.37 tok/s` (`temp=0.0`, `+15.1%`) and `21.11 tok/s` (`temp=0.25`, `+14.0%`), `12,918`-token decode `20.43 tok/s`, prefill `257.46 tok/s` (572 tok) -> `306.09-319.06 tok/s` (`2.4k-12.9k`, `+23%`), `5.41s` cold cuBLAS init stall eliminated (`-5.4s` rep1 TTFT). Optional coding profile (`MTP=1`): `24.81-25.34 tok/s` (`acc 0.821-0.828`) on code `temp=0.25` at cost of `255.6 tok/s` prefill and slower prose. Vision (`mmproj-Qwen4-35B-A3B-F16.gguf`) and repair LoRA verified live.
+  - **Code:** Auto CPU lazy-mmap check in `src/llama-model.cpp`, BF16 `conv2d-dw.cu`, Volta `sm_72` `kv_rows` QSA FlashAttention (`fattn.cu`/`fattn-tile.cuh`/`fattn-mma-f16.cuh`), coalesced small-K `mmvf.cu` for `lora_b`, selective `volta_should_halve` & MoE unfusion (`fusion.cu`/`mmvq.cu`), tiled `concat` transpose (`concat.cu`), Volta FP16 WMMA MoE `Q4_K`/`Q5_K` at `avg_cols >= 48` (`mmq-volta-wmma.cuh`/`mmid-volta.cuh`/`mmid.cu`), and eager `cublas_handle()` init (`ggml-cuda.cu`).
+  - **Docs:** `findings/qwen4-35b-a3b/2026-12-14-qwen4-35b-a3b-optimization.md` and `findings/qwen4-35b-a3b/README.md`.
   Dense 36-layer transformer (`5.06B` params, `n_embd=2560`, `n_ff=10240`, grouped RMSNorm `n_groups=2`, `250k` vocab) on `/mnt/ssd/models/K2-Horizon-4B-Q4_K_M.gguf` (2.93 GiB).
   Fused grouped RMSNorm + multiply (`src/models/k2-horizon.cpp`) and `RMS_NORM+MUL+ADD` (`norm.cu`/`ggml-cuda.cu`), vectorized 4-warp `dequantize_block_q4_K<half>` (`ggml/src/ggml-cuda/convert.cu`),
   Volta deep-K `cublasGemmEx ALGO4/5/6` (`ggml-cuda.cu`), PR `#29796` stream sync skip (`common.cuh`/`ggml-cuda.cu`), PR `#30792` + coalesced `q8_0` KV tile loader (`fattn-tile.cuh`/`fattn.cu`),
@@ -54,7 +58,7 @@ dropped, `-ub` becomes a free prefill parameter. Two configurations, both curren
   Turnkey, self-contained, verified launch scripts for each model and task profile on the Jetson Xavier:
   `run-bge-reranker-v2-m3.sh` (default encoder reranker, 8012, 2.83s for 12-doc / 10.7k tok = 3,776 tok/s), `run-zerank-2.sh` (causal reranker, 8012), `run-cybertiel-35b-coder-mtp.sh` (MTP 6 coder, 8080), `run-cybertiel-35b-120k.sh` (120k chat, 8800),
   `run-qwen36-35b-a3b.sh` (base MoE, 8081), `run-qwen38-27b.sh` (dense coder 27B, 8083), `run-deepseek-v4-9b.sh` (Q8_0 reasoning, 8084),
-  `run-spark-4b.sh` (fast edge 4B, 8085), `run-embeddinggemma-2.sh` (multimodal embedding, 8086), `run-k2-horizon-4b.sh` (K2-Horizon 4B, 8087), plus `list-models.sh` and `README.md`.
+  `run-spark-4b.sh` (fast edge 4B, 8085), `run-embeddinggemma-2.sh` (multimodal embedding, 8086), `run-k2-horizon-4b.sh` (K2-Horizon 4B, 8087), `run-qwen4-35b-a3b.sh` (Qwen4-35B-A3B + LoRA + Vision, 8088), plus `list-models.sh` and `README.md`.
 
 - **Dedicated systemd background services are active as of 2026-11-12:**
   `llama-embedding.service` (port 8086, EmbeddingGemma-2) and `llama-rerank.service` (port 8012, zerank-2)

@@ -1902,14 +1902,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
+    // resolve AUTO on systems without host mmap support: lazy tensors map on CPU memory even when GPU devices disable mmap
     if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
-        for (const auto & dev : devices) {
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu_dev) {
             ggml_backend_dev_props props;
-            ggml_backend_dev_get_props(dev.dev, &props);
+            ggml_backend_dev_get_props(cpu_dev, &props);
             if (!props.caps.mmap_support) {
                 ml.lazy.mode = LLAMA_LAZY_MODE_OFF;
-                break;
             }
         }
     }

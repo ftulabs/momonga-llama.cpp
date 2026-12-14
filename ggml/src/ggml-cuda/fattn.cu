@@ -765,9 +765,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
-    // without a bias only the MMA and vec kernels read K/V through kv_rows
+    // without a bias only the MMA, tile and vec kernels read K/V through kv_rows
     if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
+        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && (turing_mma_available(cc) || volta_mma_available(cc)) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
         float logit_softcap = 0.0f;
@@ -778,6 +778,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+        if (volta_mma_available(cc)) {
+            if (Q->ne[0] == 40 || Q->ne[0] == 72) {
+                return BEST_FATTN_KERNEL_NONE;
+            }
+            const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+            if (vec_rows && (Q->ne[1] * ncols2 <= 2 || !ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst))) {
+                return BEST_FATTN_KERNEL_VEC;
+            }
+            if (Q->ne[1] * ncols2 <= 16) {
+                const bool has_tile_kv_rows = (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) && logit_softcap == 0.0f;
+                return has_tile_kv_rows ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
+            }
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
         if (vec_rows) {
             return BEST_FATTN_KERNEL_VEC;
         }

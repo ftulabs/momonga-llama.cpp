@@ -252,6 +252,166 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 }
 
 template <typename T>
+static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+    concat_copy_slice_cont0(
+        const char * __restrict__ src,
+              char * __restrict__ dst,
+           int64_t   src_ne0,
+          uint64_t   src_nb0,
+          uint64_t   src_nb1,
+          uint64_t   src_nb2,
+          uint64_t   src_nb3,
+          uint64_t   dst_nb1,
+          uint64_t   dst_nb2,
+          uint64_t   dst_nb3,
+           int64_t   dst_x_off,
+          uint32_t   total,
+             uint3   ne0_fd,
+             uint3   ne1_fd,
+             uint3   ne2_fd) {
+    for (uint32_t idx = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += (uint32_t) blockDim.x * gridDim.x) {
+        const uint2 dm0 = fast_div_modulo(idx,   ne0_fd);
+        const uint2 dm1 = fast_div_modulo(dm0.x, ne1_fd);
+        const uint2 dm2 = fast_div_modulo(dm1.x, ne2_fd);
+
+        const int64_t i0 = dm0.y;
+        const int64_t i1 = dm1.y;
+        const int64_t i2 = dm2.y;
+        const int64_t i3 = dm2.x;
+
+        const T * s = (const T *) (src + i3 * src_nb3 + i2 * src_nb2 + i1 * src_nb1 + i0 * src_nb0);
+        T * d = (T *) (dst + i3 * dst_nb3 + i2 * dst_nb2 + i1 * dst_nb1) + dst_x_off + i0;
+        *d = *s;
+    }
+}
+
+// Coalesced shared-memory transpose tile for dim == 0 slice whose dim 1 is contiguous (nb1 == sizeof(T))
+// and dst dim 0 is contiguous (dst->nb[0] == sizeof(T)).
+template <typename T>
+static __global__ void __launch_bounds__(256)
+    concat_copy_slice_transpose_01(
+        const char * __restrict__ src,
+              char * __restrict__ dst,
+           int64_t   src_ne0,
+           int64_t   ne1,
+           int64_t   ne2,
+           int64_t   ne3,
+          uint64_t   src_nb0,
+          uint64_t   src_nb2,
+          uint64_t   src_nb3,
+          uint64_t   dst_nb1,
+          uint64_t   dst_nb2,
+          uint64_t   dst_nb3,
+           int64_t   dst_x_off) {
+    constexpr int TILE = 32;
+    constexpr int BLOCK_ROWS = 8;
+    constexpr int PAD = sizeof(T) < 4 ? (4 / (int) sizeof(T)) : 1;
+    __shared__ T tile[TILE][TILE + PAD];
+
+    const int64_t x_base = (int64_t) blockIdx.x * TILE;
+    const int64_t total_slices = ne2 * ne3;
+
+    for (int64_t slice = blockIdx.z; slice < total_slices; slice += gridDim.z) {
+        const int64_t i2 = slice % ne2;
+        const int64_t i3 = slice / ne2;
+
+        const char * src_slice = src + i3 * src_nb3 + i2 * src_nb2;
+        char       * dst_slice = dst + i3 * dst_nb3 + i2 * dst_nb2;
+
+        for (int64_t y_base = (int64_t) blockIdx.y * TILE; y_base < ne1; y_base += (int64_t) gridDim.y * TILE) {
+            const int64_t i1_r = y_base + threadIdx.x;
+            if (i1_r < ne1) {
+                #pragma unroll
+                for (int k = 0; k < TILE; k += BLOCK_ROWS) {
+                    const int64_t i0_r = x_base + threadIdx.y + k;
+                    if (i0_r < src_ne0) {
+                        tile[threadIdx.y + k][threadIdx.x] = ((const T *)(src_slice + i0_r * src_nb0))[i1_r];
+                    }
+                }
+            }
+
+            __syncthreads();
+
+            const int64_t i0_w = x_base + threadIdx.x;
+            if (i0_w < src_ne0) {
+                #pragma unroll
+                for (int k = 0; k < TILE; k += BLOCK_ROWS) {
+                    const int64_t i1_w = y_base + threadIdx.y + k;
+                    if (i1_w < ne1) {
+                        ((T *)(dst_slice + i1_w * dst_nb1))[dst_x_off + i0_w] = tile[threadIdx.x][threadIdx.y + k];
+                    }
+                }
+            }
+
+            if (y_base + (int64_t) gridDim.y * TILE < ne1 || slice + gridDim.z < total_slices) {
+                __syncthreads();
+            }
+        }
+    }
+}
+
+template <typename T>
+static bool concat_dim0_try_fast_transpose(
+        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, cudaStream_t stream) {
+    if (dst->nb[0] != sizeof(T)) {
+        return false;
+    }
+    const bool s0_c0 = src0->nb[0] == sizeof(T);
+    const bool s0_t1 = src0->nb[1] == sizeof(T);
+    const bool s1_c0 = src1->nb[0] == sizeof(T);
+    const bool s1_t1 = src1->nb[1] == sizeof(T);
+
+    if (!(s0_c0 || s0_t1) || !(s1_c0 || s1_t1)) {
+        return false;
+    }
+    if (!((s0_t1 && src0->ne[0] >= 4) || (s1_t1 && src1->ne[0] >= 4))) {
+        return false;
+    }
+
+    const int64_t total_dst = ggml_nelements(dst);
+    if (total_dst <= 0 || total_dst > INT32_MAX) {
+        return false;
+    }
+
+    auto emit_slice = [&](const ggml_tensor * s, int64_t dst_x_off) {
+        if (s->ne[0] <= 0 || dst->ne[1] <= 0 || dst->ne[2] <= 0 || dst->ne[3] <= 0) {
+            return;
+        }
+        if (s->nb[1] == sizeof(T) && s->nb[0] != sizeof(T)) {
+            const dim3 block(32, 8, 1);
+            const dim3 grid(
+                (unsigned int) ((s->ne[0] + 31) / 32),
+                (unsigned int) std::min<int64_t>((dst->ne[1] + 31) / 32, 65535),
+                (unsigned int) std::min<int64_t>(dst->ne[2] * dst->ne[3], 65535));
+            concat_copy_slice_transpose_01<T><<<grid, block, 0, stream>>>(
+                (const char *) s->data, (char *) dst->data,
+                s->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+                s->nb[0], s->nb[2], s->nb[3],
+                dst->nb[1], dst->nb[2], dst->nb[3],
+                dst_x_off);
+        } else {
+            const uint32_t total = (uint32_t) (s->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3]);
+            const uint3 ne0_fd = init_fastdiv_values((uint64_t) s->ne[0]);
+            const uint3 ne1_fd = init_fastdiv_values((uint64_t) dst->ne[1]);
+            const uint3 ne2_fd = init_fastdiv_values((uint64_t) dst->ne[2]);
+            const int blocks = (int) std::min<int64_t>(
+                (total + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 65535);
+            concat_copy_slice_cont0<T><<<blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                (const char *) s->data, (char *) dst->data,
+                s->ne[0], s->nb[0], s->nb[1], s->nb[2], s->nb[3],
+                dst->nb[1], dst->nb[2], dst->nb[3],
+                dst_x_off, total, ne0_fd, ne1_fd, ne2_fd);
+        }
+    };
+
+    emit_slice(src0, 0);
+    emit_slice(src1, src0->ne[0]);
+    return true;
+}
+
+template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
         concat_cont_cuda<T>(src0, src1, dst, dim, stream);
@@ -261,6 +421,8 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
 
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
+    } else if (dim == 0 && !ggml_is_quantized(src0->type) && concat_dim0_try_fast_transpose<T>(src0, src1, dst, stream)) {
+        return;
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 

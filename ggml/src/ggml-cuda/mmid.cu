@@ -373,3 +373,5 @@ void ggml_cuda_launch_mm_ids_helper(
             GGML_ABORT("fatal error");
     }
 }
+
+#include "mmq-volta-wmma.cuh"

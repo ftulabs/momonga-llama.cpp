@@ -117,11 +117,38 @@ __global__ void conv2d_dw_kernel(const float * __restrict__ input, const T * __r
     output[Layout::output_index(batch_idx, channel_idx, out_y_idx, out_x_idx, params)] = accumulator;
 }
 
+template <typename Layout>
+static void conv2d_dw_launch(ggml_type kernel_type, const float * x_d, const void * w_d, float * y_d,
+                             int in_w, int in_h, int out_w, int out_h, int kernel_w, int kernel_h,
+                             int stride_x, int stride_y, int padding_x, int padding_y,
+                             int dilation_x, int dilation_y, int channels, int batches,
+                             int blocks, cudaStream_t st) {
+    switch (kernel_type) {
+        case GGML_TYPE_F16:
+            conv2d_dw_kernel<half, Layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+                x_d, (const half *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
+                padding_x, padding_y, dilation_x, dilation_y, channels, batches);
+            break;
+        case GGML_TYPE_BF16:
+            conv2d_dw_kernel<nv_bfloat16, Layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+                x_d, (const nv_bfloat16 *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
+                padding_x, padding_y, dilation_x, dilation_y, channels, batches);
+            break;
+        case GGML_TYPE_F32:
+            conv2d_dw_kernel<float, Layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+                x_d, (const float *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
+                padding_x, padding_y, dilation_x, dilation_y, channels, batches);
+            break;
+        default:
+            GGML_ABORT("Unsupported kernel type for conv_2d_dw");
+    }
+}
+
 void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * kernel = dst->src[0];
     const ggml_tensor * input  = dst->src[1];
 
-    GGML_ASSERT(kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32);
+    GGML_ASSERT(kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_BF16 || kernel->type == GGML_TYPE_F32);
     GGML_ASSERT(input->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     const void *  w_d = kernel->data;
     const float * x_d = (const float *) input->data;
@@ -150,25 +177,11 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int blocks = (total + CUDA_CONV2D_DW_BLOCK_SIZE - 1) / CUDA_CONV2D_DW_BLOCK_SIZE;
 
     if (ggml_is_contiguous(input)) {
-        if (kernel->type == GGML_TYPE_F16) {
-            conv2d_dw_kernel<half, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
-                x_d, (const half *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
-                padding_x, padding_y, dilation_x, dilation_y, channels, batches);
-        } else {
-            conv2d_dw_kernel<float, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
-                x_d, (const float *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
-                padding_x, padding_y, dilation_x, dilation_y, channels, batches);
-        }
+        conv2d_dw_launch<whcn_layout>(kernel->type, x_d, w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h,
+                                      stride_x, stride_y, padding_x, padding_y, dilation_x, dilation_y, channels, batches, blocks, st);
     } else if (ggml_is_contiguous_channels(input)) {
-        if (kernel->type == GGML_TYPE_F16) {
-            conv2d_dw_kernel<half, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
-                x_d, (const half *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
-                padding_x, padding_y, dilation_x, dilation_y, channels, batches);
-        } else {
-            conv2d_dw_kernel<float, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
-                x_d, (const float *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
-                padding_x, padding_y, dilation_x, dilation_y, channels, batches);
-        }
+        conv2d_dw_launch<cwhn_layout>(kernel->type, x_d, w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h,
+                                      stride_x, stride_y, padding_x, padding_y, dilation_x, dilation_y, channels, batches, blocks, st);
     } else {
         GGML_ABORT("Unsupported memory layout for conv_2d_dw");
     }

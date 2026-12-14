@@ -20,6 +20,7 @@ run-deepseek-v4-9b.sh      8084  16,384    DeepSeek-V4-Pro 9B Q8_0           Den
 run-spark-4b.sh            8085  16,384    Spark-X2.6 4B Q8_0                Ultra-Fast Edge Model (<80ms/tok)
 run-embeddinggemma-2.sh    8086  8,192     EmbeddingGemma-2 Q8_0 + Vision    Multimodal Vector Embeddings
 run-k2-horizon-4b.sh       8087  32,768    K2-Horizon 4B Q4_K_M (Dense 5B)   30.6 tok/s decode, 772 tok/s prefill, f16 KV
+run-qwen4-35b-a3b.sh       8088  16,384    Qwen4 35B A3B Q4_K_M + LoRA + Vis 21.4 tok/s decode, 312-319 tok/s prefill, f16 KV
 
 ====================================================================================================
 USAGE EXAMPLES:

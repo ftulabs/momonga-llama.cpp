@@ -20,6 +20,7 @@ Each script embeds verified hardware flags discovered and validated through empi
 | [`run-spark-4b.sh`](run-spark-4b.sh) | `8085` | Spark 4.0B Dense | Q8_0 (4.38 GB) | Ultra-Fast Edge LLM | Sub-80ms decode latency, <5 GB VRAM |
 | [`run-embeddinggemma-2.sh`](run-embeddinggemma-2.sh) | `8086` | EmbeddingGemma-2 + Vision | Q8_0 (310 MB) | Multimodal Embedding | Text + image vector search (/v1/embeddings) |
 | [`run-k2-horizon-4b.sh`](run-k2-horizon-4b.sh) | `8087` | K2-Horizon Dense 5.06B | Q4_K_M (2.93 GiB) | Fast Dense LLM (`f16` KV) | **30.61 tok/s** decode, **771.7 tok/s** prefill (`pp2048`) |
+| [`run-qwen4-35b-a3b.sh`](run-qwen4-35b-a3b.sh) | `8088` | Qwen4 35B A3B (`qwen4exp`) + LoRA + Vision | Q4_K_M (38.54 GB, 14.08 GB lazy) | Hybrid GDN+QSA Multimodal Chat (`f16` KV) | **21.37 tok/s** decode (`T=0`), **21.11 tok/s** (`T=0.25`), **312-319 tok/s** prefill (`25.3 tok/s` code w/ `MTP=1`) |
 
 To list all available runners in terminal:
 ```bash
@@ -208,6 +209,29 @@ All scripts adhere to a uniform, robust convention:
   curl -s -X POST http://127.0.0.1:8087/completion \
     -H "Content-Type: application/json" \
     -d '{"prompt": "def quicksort(arr):", "n_predict": 64, "temperature": 0.0}' | jq -r .content
+  ```
+
+---
+
+### 3.10. Qwen4 35B A3B (`qwen4exp`) + LoRA + Vision (`run-qwen4-35b-a3b.sh`)
+- **Port:** `8088`
+- **Context:** `-c 16384` with `-ctk f16 -ctv f16` (`q8_0` KV supported for `-c 32768+`).
+- **Architecture:** Hybrid `qwen4exp` (30 Gated DeltaNet + 10 QSA sparse attention layers + 1 NextN MTP `blk.40`, 256 experts / 8 active, 248,320 vocab, 14.08 GB lazy `per_layer_token_embd.weight`) + Repair LoRA (`output.weight.lora_a`/`lora_b`) + `mmproj-Qwen4-35B-A3B-F16.gguf` (`qwen3vl_merger`).
+- **Hardware Enhancements:**
+  - Auto CPU-mmap lazy-loading for PLE table on unified-memory iGPU (`src/llama-model.cpp`).
+  - QSA sparse `kv_rows` FlashAttention enabled on Volta `sm_72` (`fattn.cu`, `fattn-tile.cuh`, `fattn-mma-f16.cuh`).
+  - BF16 direct depthwise conv enabled on CUDA (`conv2d-dw.cu`, `ggml-cuda.cu`).
+  - Coalesced 1-thread-per-row small-K MMVF for `output.weight.lora_b` (`K=8, N=248320`, `2.05 ms -> <0.1 ms`, `mmvf.cu`).
+  - Volta MoE unfusion (`Q4_K`/`Q5_K`/`Q6_K` in `fusion.cu`) + selective `halve_iters` (`mmvq.cu`: `21.37 tok/s` `T=0`, `21.11 tok/s` `T=0.25`, `20.43 tok/s` at 12.9k ctx).
+  - Coalesced 32x32 shared-memory transpose `concat_non_cont` (`concat.cu`, `28.07 ms -> <1.6 ms`, `+12.2%` prefill).
+  - Volta FP16 Tensor Core WMMA MoE (`mmq-volta-wmma.cuh`, `Q4_K`/`Q5_K` at `avg_cols >= 48` -> `306-319 tok/s` prefill flat through 12.9k).
+  - Eager `cuBLAS` handle init at `ggml_backend_cuda_init` (`ggml-cuda.cu`), eliminating the `5.41s` cold first-prompt `cudaFree` stall.
+  - `-t 4 -tb 4 --poll 50 -ub 2048 -b 2048` (optional coding `MTP=1` with `-n-max 2 -p-min 0.40` hits `24.81-25.34 tok/s` on code).
+- **Test Request:**
+  ```bash
+  curl -s -X POST http://127.0.0.1:8088/completion \
+    -H "Content-Type: application/json" \
+    -d '{"prompt": "Explain hash tables concisely:", "n_predict": 96, "temperature": 0.25}' | jq -r .content
   ```
 
 ---

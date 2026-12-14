@@ -1397,6 +1397,19 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const int     blocks_per_row_x      = ncols_x / qk;
     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
 
+    const bool is_volta = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
+    const auto volta_should_halve = [&] {
+        if (!is_volta) {
+            return false;
+        }
+        const int cover_q6k = calc_nwarps(GGML_TYPE_Q6_K, 1, MMVQ_PARAMETERS_TURING) * blocks_per_iter_1warp;
+        const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                                fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+        return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+               (type == GGML_TYPE_Q6_K && blocks_per_row_x < cover_q6k) ||
+               (type == GGML_TYPE_Q8_0 && ((nrows_x > 512 && nrows_x < 65536) || has_fusion));
+    };
+
     const auto should_use_small_k = [&](int c_ncols_dst) {
         // Experiment hook: 1 forces the wide rows_per_block layout, 0 forces it off, -1 uses
         // the table below.
@@ -1409,8 +1422,6 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 return smallk_env != 0;
             }
         }
-        const bool is_volta = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
-
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
@@ -1421,12 +1432,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int  cover   = nwarps * blocks_per_iter_1warp;
         bool       use     = nwarps > 1 &&
                              (blocks_per_row_x < cover || blocks_per_row_x % cover == 0);
-        if (is_volta && !has_ids && c_ncols_dst == 1) {
-            if (type == GGML_TYPE_Q4_K) {
+        if (is_volta && c_ncols_dst == 1) {
+            if (volta_should_halve()) {
                 // Handled by should_halve_iters (nwarps=1, rpb=4) to avoid barrier and warp tail idleness.
                 return false;
             }
-            if (type == GGML_TYPE_Q6_K) {
+            if (!has_ids && type == GGML_TYPE_Q6_K) {
                 // Q6_K hides 16-bit load/ALU stalls better with nwarps=2; 4 rows/block still improves
                 // y-vector reuse whenever blocks_per_row_x is a multiple of 1-warp iteration width (e.g. K=2560).
                 use = blocks_per_row_x < cover || blocks_per_row_x % blocks_per_iter_1warp == 0;
@@ -1467,11 +1478,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
     // Whether nwarps adjustment pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
     const auto should_halve_iters = [&] {
         if (table_id == MMVQ_PARAMETERS_TURING) {
-            // On Volta (sm_72), dense Q4_K with ncols_dst=1 reaches ~98 GB/s using nwarps=1, rpb=4
-            // (eliminating barrier, shared memory reduction, and warp-1 tail idleness).
-            return !has_ids &&
-                   GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING &&
-                   type == GGML_TYPE_Q4_K;
+            // On Volta (sm_72), Q4_K, Q5_K, and small-K Q6_K (dense and MoE) with ncols_dst=1
+            // benefit from nwarps=1, rpb=4 (eliminating barrier, shared memory reduction, and warp-1 tail idleness).
+            return volta_should_halve();
         }
         if (table_id != MMVQ_PARAMETERS_GB10) {
             return false;

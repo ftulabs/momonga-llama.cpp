@@ -373,3 +373,17 @@ Or directly via `llama-server`:
 ```
 *(Note: Pinning `-c 8192` is mandatory on Xavier to prevent default unpinned auto-allocation of 48 GB KV cache).*
 
+---
+
+# Known good: Qwen4-35B-A3B Hybrid GDN+QSA+Vision+LoRA (21.37 tok/s T=0, 21.11 tok/s T=0.25, 24.81-25.34 tok/s coding MTP=1, 306-319 tok/s prefill)
+
+**Status:** 2026-12-14, on `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf` (`qwen4exp`, 38.54 GB with 14.08 GB lazy-mmapped `per_layer_token_embd.weight` `Q5_0`, plus `Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf` and `mmproj-Qwen4-35B-A3B-F16.gguf`).
+- **Launch script:** `runbest/run-qwen4-35b-a3b.sh` (port `8088`, plain default; `MTP=1` optional coding profile).
+- **Verified Plain Default (`--spec-type none -c 16384 -ub 2048 -b 2048 -t 4 -tb 4 --poll 50 -ctk f16 -ctv f16`):**
+  - **Decode (`NPRED=400`, 5 reps):** **21.37 tok/s** median (`temp=0.0`, `+15.1%` over `18.57` baseline) and **21.11 tok/s** median (`temp=0.25`, `+14.0%` over `18.51` baseline); flag A/B peaked at **21.64 tok/s**; 12,918-token decode **20.43 tok/s** (`+14.5%`), **0 / 0 graph reallocs**.
+  - **Prefill (`cache_prompt=false`):** `572` tok = **257.46 tok/s**, `2,387` tok = **306.09 tok/s** (`313.97 tok/s` pre-LoRA), `9,571` tok = **311.86 tok/s** (`319.06 tok/s`, `+23.1%` over `259.08` QSA baseline), `12,918` tok = **311.64 tok/s**; cold first-prompt cuBLAS init stall (`5.41 s`) eliminated via eager `cublas_handle()`.
+  - **Multimodal Vision:** Live `/v1/chat/completions` verified (`128x128` PNG -> `"A red circle on a blue background."`, `54` prompt / `67` completion tokens).
+  - **Optional Coding Profile (`MTP=1`, `--spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0.40 -ub 2048 -b 2048`):** **24.81 - 25.34 tok/s** (`acc 0.821-0.828`, `mean_len 2.51-2.55`) on coding (`temp=0.25`), trading prefill (`255.6 tok/s`) and lower acceptance on varied prose (`19.01 - 22.44 tok/s`).
+- **Report:** [findings/qwen4-35b-a3b/2026-12-14-qwen4-35b-a3b-optimization.md](findings/qwen4-35b-a3b/2026-12-14-qwen4-35b-a3b-optimization.md)
+
+
