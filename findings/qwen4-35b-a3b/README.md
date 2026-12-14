@@ -4,4 +4,4 @@ Engineering records for optimizing **Qwen4-35B-A3B-Uncensored-AD-Q4_K_M** (`qwen
 
 | Date | Report | Summary |
 |---|---|---|
-| 2026-12-14 | [2026-12-14-qwen4-35b-a3b-optimization.md](2026-12-14-qwen4-35b-a3b-optimization.md) | Full-stack decode (`18.57 -> 21.37` / `21.64 tok/s`, `+15%`, `20.43 tok/s` at 12.9k ctx) & prefill (`259 -> 312-319 tok/s`, `+23%`) + 5.41s cold TTFT elimination + multimodal vision & LoRA verification |
+| 2026-12-14 | [2026-12-14-qwen4-35b-a3b-optimization.md](2026-12-14-qwen4-35b-a3b-optimization.md) | Full-stack decode (`18.57 -> 21.73 tok/s` `T=0`, `21.25 tok/s` `T=0.25`, `25.71-27.20 tok/s` coding `MTP=1`) & prefill (`221 -> 391.3 tok/s` at 9.5k, `389.7 tok/s` at 13.7k, `+77%`) + `dsv4-hc`/`concat2d`/`moe-red` `vec4`, Volta WMMA MoE v3, Volta GDN WMMA, 5.41s cold TTFT elimination, and live Vision + LoRA verification |

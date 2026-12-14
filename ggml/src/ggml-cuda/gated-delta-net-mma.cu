@@ -3,6 +3,10 @@
 
 #include <climits>
 #include <mutex>
+#include <type_traits>
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+#include <mma.h>
+#endif
 
 namespace ggml_cuda_gated_delta_net_mma {
 constexpr int D = 128;
@@ -426,12 +430,307 @@ static bool init(int device) {
     return available[device];
 }
 
+template <int R, int C> struct matrix_v {
+    static constexpr int alloc = C + 8;
+    __half hi[R * alloc];
+
+    static __device__ __forceinline__ int index(int r, int c) { return r * alloc + c; }
+
+    __device__ __forceinline__ void store2(int r, int c, float2 x) {
+        *reinterpret_cast<__half2 *>(hi + index(r, c)) = __float22half2_rn(x);
+    }
+
+    __device__ __forceinline__ void store(int r, int c, float x) {
+        hi[index(r, c)] = __float2half(x);
+    }
+};
+
+template <int C, int V> struct alignas(128) shared_volta {
+    matrix_v<C, D> q, k;
+    matrix_v<C, C> p, inverse;
+    matrix_v<C, V> delta;
+    union {
+        matrix_v<D, V> state;
+        matrix_v<C, V> solved;
+    } scratch;
+    float fbuf[8][256];
+    float lower[C * C], prefix[C], beta[C];
+};
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+template <int K, bool TA = false, bool TB = false, int AR, int AC, int BR, int BC>
+__device__ __forceinline__ void product_v_acc(
+        nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> & c,
+        const matrix_v<AR, AC> & a, const matrix_v<BR, BC> & b, int row, int col) {
+    using namespace nvcuda;
+#pragma unroll
+    for (int k = 0; k < K; k += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half,
+            typename std::conditional<TA, wmma::col_major, wmma::row_major>::type> ah;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half,
+            typename std::conditional<TB, wmma::row_major, wmma::col_major>::type> bh;
+        if constexpr (TA) {
+            wmma::load_matrix_sync(ah, a.hi + a.index(k, row), a.alloc);
+        } else {
+            wmma::load_matrix_sync(ah, a.hi + a.index(row, k), a.alloc);
+        }
+        if constexpr (TB) {
+            wmma::load_matrix_sync(bh, b.hi + b.index(k, col), b.alloc);
+        } else {
+            wmma::load_matrix_sync(bh, b.hi + b.index(col, k), b.alloc);
+        }
+        wmma::mma_sync(c, ah, bh, c);
+    }
+}
+#endif
+
+template <int C, int V>
+static __global__ __launch_bounds__(256, 2) void gdn_single_volta(ggml_cuda_gdn_mma_args a) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    using namespace nvcuda;
+    static_assert(C == 32 && V == 32 && D == 128, "Volta GDN WMMA requires C=32, V=32, D=128");
+    extern __shared__ __align__(128) unsigned char bytes[];
+    auto & s = *reinterpret_cast<shared_volta<C, V> *>(bytes);
+
+    const int lane  = threadIdx.x; // 0..31
+    const int warp  = threadIdx.y; // 0..7
+    const int slice = blockIdx.x % (D / V);
+    const int h     = (blockIdx.x / (D / V)) % a.H;
+    const int seq   = blockIdx.x / ((D / V) * a.H);
+    const int v0    = slice * V;
+
+    const int64_t soff = ((int64_t) seq * a.H + h) * D * D;
+    const int64_t qoff = (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
+    const int64_t voff = seq * a.sv3 + h * a.sv1 + v0;
+    const int64_t goff = seq * a.sb3 + h * a.sb1;
+    float *       out  = a.dst + ((int64_t) seq * a.n_tokens * a.H + h) * D + v0;
+
+    // 128x32 state = 8x2 = 16 tiles of 16x16 -> 2 tiles per warp
+    constexpr int STATE_TILES = (D / 16) * (V / 16);
+    constexpr int PER_WARP = STATE_TILES / 8; // 2
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> state_frag[PER_WARP];
+    #pragma unroll
+    for (int j = 0; j < PER_WARP; ++j) {
+        const int ti = warp + j * 8;
+        const int r = (ti >> 1) * 16;
+        const int c = (ti & 1) * 16;
+        wmma::load_matrix_sync(state_frag[j], a.state + soff + (int64_t) (v0 + c) * D + r, D, wmma::mem_col_major);
+    }
+
+    for (int64_t t0 = 0; t0 < a.n_tokens; t0 += C) {
+        const int valid = min((int64_t) C, a.n_tokens - t0);
+
+        #pragma unroll
+        for (int j = 0; j < C / 8; ++j) {
+            const int t = warp + 8 * j;
+            const int d = 4 * lane;
+            float4 q = make_float4(0, 0, 0, 0);
+            float4 k = make_float4(0, 0, 0, 0);
+            if (t0 + t < a.n_tokens) {
+                const int64_t off = qoff + (t0 + t) * a.sq2 + d;
+                if ((((uintptr_t) (a.q + off) | (uintptr_t) (a.k + off)) & 15) == 0) {
+                    q = *reinterpret_cast<const float4 *>(a.q + off);
+                    k = *reinterpret_cast<const float4 *>(a.k + off);
+                } else {
+                    q = make_float4(a.q[off], a.q[off + 1], a.q[off + 2], a.q[off + 3]);
+                    k = make_float4(a.k[off], a.k[off + 1], a.k[off + 2], a.k[off + 3]);
+                }
+            }
+            s.q.store2(t, d + 0, make_float2(q.x * a.scale, q.y * a.scale));
+            s.q.store2(t, d + 2, make_float2(q.z * a.scale, q.w * a.scale));
+            s.k.store2(t, d + 0, make_float2(k.x, k.y));
+            s.k.store2(t, d + 2, make_float2(k.z, k.w));
+        }
+
+        if (warp == 0) {
+            const int t = lane;
+            float g = (t < valid) ? a.g[goff + (t0 + t) * a.sb2] : 0.f;
+            const float beta = (t < valid) ? a.beta[goff + (t0 + t) * a.sb2] : 0.f;
+            #pragma unroll
+            for (int offset = 1; offset < 32; offset *= 2) {
+                const float prev = ggml_cuda_shfl_up(g, offset, 32);
+                if (lane >= offset) {
+                    g += prev;
+                }
+            }
+            s.prefix[t] = g;
+            s.beta[t]   = beta;
+        }
+
+        #pragma unroll
+        for (int j = 0; j < PER_WARP; ++j) {
+            const int ti = warp + j * 8;
+            const int r = (ti >> 1) * 16;
+            const int c = (ti & 1) * 16;
+            wmma::store_matrix_sync(s.fbuf[warp], state_frag[j], 16, wmma::mem_row_major);
+            for (int i = lane; i < 256; i += 32) {
+                s.scratch.state.store(r + (i >> 4), c + (i & 15), s.fbuf[warp][i]);
+            }
+        }
+        __syncthreads();
+
+        // 8 warps work in parallel:
+        // warps 0..3: gram (32x32 -> 4 tiles) AND P (32x32 -> 4 tiles)
+        // warps 4..7: qs   (32x32 -> 4 tiles) AND ks (32x32 -> 4 tiles)
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> base_out_frag;
+        if (warp < 4) {
+            const int r = (warp >> 1) * 16;
+            const int c = (warp & 1) * 16;
+            // gram tile (only strictly lower triangular needed; still fast to check c <= r)
+            if (c <= r) {
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> xg;
+                wmma::fill_fragment(xg, 0.0f);
+                product_v_acc<D, false, false>(xg, s.k, s.k, r, c);
+                wmma::store_matrix_sync(s.fbuf[warp], xg, 16, wmma::mem_row_major);
+                for (int i = lane; i < 256; i += 32) {
+                    const int rr = r + (i >> 4), cc = c + (i & 15);
+                    if (cc < rr) {
+                        const float v = (rr < valid) ? s.fbuf[warp][i] * expf(s.prefix[rr] - s.prefix[cc]) : 0.f;
+                        s.lower[rr * C + cc] = v * s.beta[rr];
+                    }
+                }
+            }
+            // P tile (lower triangular)
+            if (c <= r) {
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> xp;
+                wmma::fill_fragment(xp, 0.0f);
+                product_v_acc<D, false, false>(xp, s.q, s.k, r, c);
+                wmma::store_matrix_sync(s.fbuf[warp], xp, 16, wmma::mem_row_major);
+                for (int i = lane; i < 256; i += 32) {
+                    const int rr = r + (i >> 4), cc = c + (i & 15);
+                    const float v = (rr < valid && cc <= rr) ? s.fbuf[warp][i] * expf(s.prefix[rr] - s.prefix[cc]) : 0.f;
+                    s.p.store(rr, cc, v);
+                }
+            } else {
+                for (int i = lane; i < 256; i += 32) {
+                    s.p.store(r + (i >> 4), c + (i & 15), 0.f);
+                }
+            }
+        } else {
+            const int ti = warp - 4;
+            const int r = (ti >> 1) * 16;
+            const int c = (ti & 1) * 16;
+            wmma::fill_fragment(base_out_frag, 0.0f);
+            product_v_acc<D, false, true>(base_out_frag, s.q, s.scratch.state, r, c);
+            // Keep scaled base_out_frag? No, per-row prefix varies across rows of tile, so scale via s.fbuf[warp]
+            wmma::store_matrix_sync(s.fbuf[warp], base_out_frag, 16, wmma::mem_row_major);
+            for (int i = lane; i < 256; i += 32) {
+                const int t = r + (i >> 4);
+                s.fbuf[warp][i] *= expf(s.prefix[t]);
+            }
+            wmma::load_matrix_sync(base_out_frag, s.fbuf[warp], 16, wmma::mem_row_major);
+
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> ks;
+            wmma::fill_fragment(ks, 0.0f);
+            product_v_acc<D, false, true>(ks, s.k, s.scratch.state, r, c);
+            wmma::store_matrix_sync(s.fbuf[warp], ks, 16, wmma::mem_row_major);
+            for (int i = lane; i < 256; i += 32) {
+                const int t = r + (i >> 4), v = c + (i & 15);
+                const float decay = expf(s.prefix[t]);
+                const float vv = (t < valid) ? a.v[voff + (t0 + t) * a.sv2 + v] : 0.f;
+                s.delta.store(t, v, s.beta[t] * (vv - decay * s.fbuf[warp][i]));
+            }
+        }
+        __syncthreads();
+
+        for (int row = warp; row < C; row += 8) {
+            float xv = (lane == row) ? 1.f : (lane < row ? -s.lower[row * C + lane] : 0.f);
+            for (int pivot = row - 1; pivot > 0; --pivot) {
+                const float xp = ggml_cuda_shfl(xv, pivot, 32);
+                if (lane < pivot) {
+                    xv -= xp * s.lower[pivot * C + lane];
+                }
+            }
+            s.inverse.store(row, lane, xv);
+        }
+        __syncthreads();
+
+        // 4 warps compute solved = inverse * delta (32x32 = 4 tiles)
+        if (warp < 4) {
+            const int r = (warp >> 1) * 16;
+            const int c = (warp & 1) * 16;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> xs;
+            wmma::fill_fragment(xs, 0.0f);
+            product_v_acc<C, false, true>(xs, s.inverse, s.delta, r, c);
+            wmma::store_matrix_sync(s.fbuf[warp], xs, 16, wmma::mem_row_major);
+            for (int i = lane; i < 256; i += 32) {
+                const int t = r + (i >> 4), v = c + (i & 15);
+                const float val = s.fbuf[warp][i];
+                s.scratch.solved.store(t, v, val);
+                s.delta.store(t, v, (t < valid) ? val * expf(s.prefix[valid - 1] - s.prefix[t]) : 0.f);
+            }
+        }
+        __syncthreads();
+
+        // Warps 4..7 already hold base_out_frag in registers!! Accumulate P * solved directly into base_out_frag!
+        if (warp >= 4) {
+            const int ti = warp - 4;
+            const int r = (ti >> 1) * 16;
+            const int c = (ti & 1) * 16;
+            product_v_acc<C, false, true>(base_out_frag, s.p, s.scratch.solved, r, c);
+            wmma::store_matrix_sync(s.fbuf[warp], base_out_frag, 16, wmma::mem_row_major);
+            for (int i = lane; i < 256; i += 32) {
+                const int t = r + (i >> 4), v = c + (i & 15);
+                if (t < valid) {
+                    out[(t0 + t) * a.H * D + v] = s.fbuf[warp][i];
+                }
+            }
+        }
+
+        const float decay = expf(s.prefix[valid - 1]);
+        #pragma unroll
+        for (int j = 0; j < PER_WARP; ++j) {
+            const int ti = warp + j * 8;
+            const int r = (ti >> 1) * 16;
+            const int c = (ti & 1) * 16;
+            #pragma unroll
+            for (int i = 0; i < state_frag[j].num_elements; ++i) {
+                state_frag[j].x[i] *= decay;
+            }
+            product_v_acc<C, true, true>(state_frag[j], s.k, s.delta, r, c);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int j = 0; j < PER_WARP; ++j) {
+        const int ti = warp + j * 8;
+        const int r = (ti >> 1) * 16;
+        const int c = (ti & 1) * 16;
+        wmma::store_matrix_sync(a.state_out + soff + (int64_t) (v0 + c) * D + r, state_frag[j], D, wmma::mem_col_major);
+    }
+#else
+    GGML_UNUSED_VARS(a);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int C, int V>
+static bool init_volta(int device) {
+    static std::once_flag once[GGML_CUDA_MAX_DEVICES];
+    static bool           available[GGML_CUDA_MAX_DEVICES] = {};
+    std::call_once(once[device], [device] {
+        ggml_cuda_set_device(device);
+        if (sizeof(shared_volta<C, V>) > ggml_cuda_info().devices[device].smpbo) {
+            return;
+        }
+        const auto status = cudaFuncSetAttribute((const void *) gdn_single_volta<C, V>,
+                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared_volta<C, V>));
+        available[device] = status == cudaSuccess;
+        if (status != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+    });
+    return available[device];
+}
+
 enum class gdn_path {
     ar,
     slice32_one_block,
     slice32_two_blocks,
     slice64,
-    whole_head
+    whole_head,
+    volta_slice16
 };
 
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a) {
@@ -466,6 +765,16 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     return gdn_path::ar;
 #else
     // Enable only architectures benchmarked for this schedule. MMA support alone does not imply a speedup.
+    if (volta_mma_available(info.cc)) {
+        static const bool volta_gdn_enabled = [] {
+            const char * e = getenv("GGML_CUDA_VOLTA_GDN_WMMA");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (!volta_gdn_enabled) {
+            return gdn_path::ar;
+        }
+        return init_volta<32, 32>(device) ? gdn_path::volta_slice16 : gdn_path::ar;
+    }
     if (!ampere_mma_available(info.cc) ||
         (info.cc != GGML_CUDA_CC_AMPERE_GA10X && info.cc != GGML_CUDA_CC_ADA_LOVELACE &&
          info.cc != GGML_CUDA_CC_BLACKWELL && info.cc != GGML_CUDA_CC_GB10)) {
@@ -501,7 +810,9 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cuda
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
     gdn_single<16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
 #else
-    if (path == gdn_path::slice32_two_blocks) {
+    if (path == gdn_path::volta_slice16) {
+        gdn_single_volta<32, 32><<<a.H * a.n_seqs * (D / 32), dim3(32, 8), sizeof(shared_volta<32, 32>), stream>>>(a);
+    } else if (path == gdn_path::slice32_two_blocks) {
         gdn_single<16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
     } else if (path == gdn_path::slice32_one_block) {
         gdn_single<16, 32, 1><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);

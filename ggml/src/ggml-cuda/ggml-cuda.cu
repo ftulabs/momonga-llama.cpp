@@ -2477,6 +2477,37 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+static const char * ggml_cuda_get_or_quantize_q8_1(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    if (ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1) != nullptr ||
+            !tls_src1_conv_cache || src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float)) {
+        return nullptr;
+    }
+    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2], ne13 = src1->ne[3];
+    cudaStream_t stream = ctx.stream();
+    if (tls_src1_conv_cache->matches_q8_1(src1, stream)) {
+        return tls_src1_conv_cache->q8_1_buf->get();
+    }
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t  q8_bytes    = (size_t) (ne13 * ne12 * ne11 * ne10_padded) * sizeof(block_q8_1) / QK8_1;
+    tls_src1_conv_cache->reset_q8_1();
+    tls_src1_conv_cache->q8_1_buf = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), q8_bytes);
+    const int64_t s11 = src1->nb[1] / sizeof(float);
+    const int64_t s12 = src1->nb[2] / sizeof(float);
+    const int64_t s13 = src1->nb[3] / sizeof(float);
+    quantize_row_q8_1_cuda(
+        src1->data, src1->type, tls_src1_conv_cache->q8_1_buf->get(),
+        ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+    tls_src1_conv_cache->q8_1_data   = src1->data;
+    tls_src1_conv_cache->q8_1_nbytes = ggml_nbytes(src1);
+    for (int i = 0; i < 4; ++i) {
+        tls_src1_conv_cache->q8_1_ne[i] = src1->ne[i];
+        tls_src1_conv_cache->q8_1_nb[i] = src1->nb[i];
+    }
+    tls_src1_conv_cache->q8_1_stream = stream;
+    return tls_src1_conv_cache->q8_1_buf->get();
+}
+
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2543,33 +2574,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
-        const char * preq_y = nullptr;
-        if (ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1) == nullptr &&
-                tls_src1_conv_cache && src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float)) {
-            cudaStream_t stream = ctx.stream();
-            if (tls_src1_conv_cache->matches_q8_1(src1, stream)) {
-                preq_y = tls_src1_conv_cache->q8_1_buf->get();
-            } else {
-                const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-                const size_t  q8_bytes    = (size_t) (ne13 * ne12 * ne11 * ne10_padded) * sizeof(block_q8_1) / QK8_1;
-                tls_src1_conv_cache->reset_q8_1();
-                tls_src1_conv_cache->q8_1_buf = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), q8_bytes);
-                const int64_t s11 = src1->nb[1] / sizeof(float);
-                const int64_t s12 = src1->nb[2] / sizeof(float);
-                const int64_t s13 = src1->nb[3] / sizeof(float);
-                quantize_row_q8_1_cuda(
-                    src1->data, src1->type, tls_src1_conv_cache->q8_1_buf->get(),
-                    ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-                tls_src1_conv_cache->q8_1_data   = src1->data;
-                tls_src1_conv_cache->q8_1_nbytes = ggml_nbytes(src1);
-                for (int i = 0; i < 4; ++i) {
-                    tls_src1_conv_cache->q8_1_ne[i] = src1->ne[i];
-                    tls_src1_conv_cache->q8_1_nb[i] = src1->nb[i];
-                }
-                tls_src1_conv_cache->q8_1_stream = stream;
-                preq_y = tls_src1_conv_cache->q8_1_buf->get();
-            }
-        }
+        const char * preq_y = ggml_cuda_get_or_quantize_q8_1(ctx, src1);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr, preq_y);
         return fold;
     }
@@ -2849,7 +2854,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
                     const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
-                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
+                    const char * preq_y = ggml_cuda_get_or_quantize_q8_1(ctx, src1);
+                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr, preq_y);
                     return fold;
                 }
             } else if (ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {

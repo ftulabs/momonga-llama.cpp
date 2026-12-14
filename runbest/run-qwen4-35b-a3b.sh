@@ -19,12 +19,14 @@
 #   - BF16 direct depthwise conv enabled on CUDA0 for PLE layers
 #   - Coalesced 1-thread-per-row small-K MMVF for output.weight.lora_b (K=8, N=248320)
 #   - Volta MoE unfusion (Q4_K/Q5_K/Q6_K) + selective halve_iters MMVQ (+15% decode)
-#   - Coalesced 32x32 shared-memory transpose concat_non_cont (+12.2% prefill)
-#   - Volta FP16 Tensor Core WMMA MoE for Q4_K/Q5_K wide prefill chunks
-#   - Eager cuBLAS initialization at backend init (eliminates 5.4s cold TTFT stall)
-#   - Throughput (plain): 21.37 tok/s (T=0) / 21.11 tok/s (T=0.25) decode,
-#     20.43 tok/s at 12.9k context, 306-319 tok/s prefill (flat 2k -> 12.9k tokens)
-#   - Optional coding MTP (MTP=1): 27.46 tok/s on code w/ draft-vocab-32k (n-max 2, p-min 0.40)
+#   - 1-pass vec4 dsv4-hc.cu (108-112 GB/s) & float4 moe-weighted-reduction.cu
+#   - 2D super-tiled shared-memory transpose concat_copy_slice_transpose_01
+#   - Volta FP16 WMMA MoE v3 (Q4_K >= 24, Q5_K >= 32) + Volta FP16 GDN gdn_single_volta<32,32>
+#   - MUL_MAT_ID q8_1 cache & eager cuBLAS init (eliminates 5.41s cold TTFT stall)
+#   - Throughput (plain): 21.73 tok/s (T=0) / 21.25 tok/s (T=0.25) decode,
+#     20.43 tok/s at 12.9k context, 374.2-391.3 tok/s prefill (2.4k -> 13.7k tokens)
+#   - Optional coding MTP (MTP=1, auto q8_0 KV & ub=1024): 25.71 tok/s median / 27.20 peak
+#     on code w/ draft-vocab-32k (n-max 2, p-min 0.50, acc 0.890), 21.04 tok/s prose
 #
 # Usage:
 #   ./run-qwen4-35b-a3b.sh              # Default plain profile (16k ctx, port 8088)
@@ -45,9 +47,17 @@ CTX=${1:-16384}
 PORT=${PORT:-8088}
 HOST=${HOST:-"0.0.0.0"}
 WARMUP=${WARMUP:-1}
-KVK=${KVK:-"f16"}
-KVV=${KVV:-"f16"}
 MTP=${MTP:-0}
+if [ "$MTP" = "1" ]; then
+  KVK=${KVK:-"q8_0"}
+  KVV=${KVV:-"q8_0"}
+  UB=${UB:-1024}
+else
+  KVK=${KVK:-"f16"}
+  KVV=${KVV:-"f16"}
+  UB=${UB:-2048}
+fi
+B=${B:-$UB}
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
@@ -86,7 +96,7 @@ if [ "$MTP" = "1" ]; then
     --spec-type draft-mtp
     --spec-draft-n-max "${DRAFT_NMAX:-2}"
     --spec-draft-n-min 0
-    --spec-draft-p-min "${DRAFT_PMIN:-0.40}"
+    --spec-draft-p-min "${DRAFT_PMIN:-0.50}"
     --spec-draft-p-split 0.1
   )
   if [ "$DRAFT_VOCAB" != "none" ] && [ -n "$DRAFT_VOCAB" ] && [ -f "$DRAFT_VOCAB" ]; then
@@ -109,7 +119,7 @@ echo "================================================================="
 env -u GGML_CUDA_DISABLE_GRAPHS "$BIN" \
   -m "$MODEL" \
   -c "$CTX" -fa on -ngl 99 -ncmoe 0 -t 4 -tb 4 \
-  -ctk "$KVK" -ctv "$KVV" -ub 2048 -b 2048 --poll 50 --parallel 1 \
+  -ctk "$KVK" -ctv "$KVV" -ub "$UB" -b "$B" --poll 50 --parallel 1 \
   "${SPEC_ARGS[@]}" \
   "${LORA_ARG[@]}" "${MMPROJ_ARG[@]}" --load-mode none \
   --alias "Qwen4 35B A3B" \

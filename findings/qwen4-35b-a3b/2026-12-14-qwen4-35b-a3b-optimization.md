@@ -15,16 +15,16 @@
 
 | Metric | Baseline (unmodified fork) | Final Verified (`run-qwen4-35b-a3b.sh`) | Delta |
 |---|---|---|---|
-| Decode `NPRED=400`, `temp=0.0` (5 reps, `prompt2.txt`) | 18.57 tok/s | **21.37 tok/s** (peak 21.64-21.73 in flag A/B) | **+15.1%** |
-| Decode `NPRED=400`, `temp=0.25` (5 reps, `prompt2.txt`) | 18.51 tok/s | **21.11 tok/s** (21.52 on `plain-f16` code/prose) | **+14.0%** |
+| Decode `NPRED=400`, `temp=0.0` (5 reps, `prompt2.txt`) | 18.57 tok/s | **21.73 tok/s** (21.76 warm median) | **+17.0%** |
+| Decode `NPRED=400`, `temp=0.25` (5 reps, `prompt2.txt`) | 18.51 tok/s | **21.25 tok/s** (`21.52` on `q81id` earlier; `21.11` prior `f16`) | **+14.8%** |
 | Long-context decode (~12-13k ctx, `temp=0.25`) | ~17.85 tok/s (after QSA FA) | **20.43 tok/s** (at 12,918 tokens, 0 reallocs) | **+14.5%** |
-| Optional Coding MTP (`MTP=1`, `n-max 2, p-min 0.40`, code `temp=0.25`) | 17.75 tok/s (`n-max 6 p-min 0.5`) | **26.07 - 27.46 tok/s** w/ `draft-vocab-32k.json` (`24.81-25.34` full vocab; acc 0.805-0.828) | **+50%** vs MTP baseline |
-| Prefill `pp2k` (`~2,387` tok, `cache_prompt=false`) | 275.68 tok/s (259.1 w/ QSA FA) | **306.09 - 316.86 tok/s** | **+18.1% - +22.3%** vs QSA |
-| Prefill `pp9.5k` (`~9,571` tok, `cache_prompt=false`) | 276.37 tok/s (259.1 w/ QSA FA) | **311.86 - 319.06 tok/s** | **+20.4% - +23.1%** vs QSA |
-| Prefill `pp12.9k` (`12,918` tok, `cache_prompt=false`) | ~259.77 tok/s | **311.64 tok/s** (flat curve) | **+20.0%** |
+| Optional Coding MTP (`MTP=1`, `n-max 2, p-min 0.50`, `code8k` `temp=0.25`) | 17.75 tok/s (`n-max 6 p-min 0.5`) | **25.71 - 26.34 tok/s** w/ `draft-vocab-32k.json` (`27.20` peak; acc `0.890-0.901`) | **+44.8% - +48.4%** vs MTP baseline |
+| Prefill `pp2k` (`2,385` tok, `cache_prompt=false`) | 275.68 tok/s (`248.8` QSA FA) | **374.2 tok/s** (`6,381 ms` TTFT) | **+50.4%** vs QSA |
+| Prefill `pp9.5k` (`9,563` tok, `cache_prompt=false`) | 276.37 tok/s (`221.1` QSA FA) | **391.3 tok/s** (`391.6` rep3, `24,461 ms` TTFT) | **+77.0%** vs QSA |
+| Prefill `pp13.7k` (`13,739` tok, `cache_prompt=false`) | ~259.77 tok/s (`12.9k`) | **389.7 tok/s** (`35,275 ms` TTFT, flat curve) | **+50.0%** |
 | Cold first-prompt stall (`WARMUP=0`, `cuBLAS` lazy init) | +5.16s to +5.41s (`cudaFree`) | **~0.22s** (`cublasCreate` moved to backend init) | **-5.2 s cold TTFT** |
 | Lazy PLE mode (`--lazy-mode auto` default) | Fails without `--lazy-mode on` | **Auto-enabled via CPU `mmap_support`** | Clean UX |
-| Multimodal Vision (`mmproj` + LoRA, `/v1/chat/completions`) | Tested | **Verified live** (`"A red circle on a blue background."`) | Exact |
+| Multimodal Vision (`mmproj` + LoRA, `/v1/chat/completions`, `temp=0.25`) | Tested | **Verified live** (`matmul.png`: `2,116` tok in `17.18s`, `20.73 tok/s`) | Exact |
 
 ---
 
@@ -87,19 +87,29 @@
 - **MTP (`draft-mtp`) vs Plain (`-ub 2048 -b 2048`):**
   Unlike Cyber-Tiel, Qwen4 has **no decode cliff at `-ub 2048`** (`24.8-25.6 tok/s` code vs `108.6` prefill at `-ub 32` -> `-ub 32` is obsolete here). However, MTP still adds `+1.68s` (`255.6 vs 311.3 tok/s`) on 2k prefill and drops prose below/near plain (`18.5-22.4` variable) while winning decisively on code:
   - `plain` (`--spec-type none`, default): `21.37` (`T=0`), `21.11` (`T=0.25`), `306-319 tok/s` prefill.
-  - `mtp-ub2048-fulln2` (`-n-max 2 -p-min 0.40`, `MTP=1`): `24.81 / 25.34 tok/s` code (`acc 0.821-0.828`, `len 2.51-2.55`), `19.01 / 22.44` prose, `255.6 tok/s` prefill. With `--spec-draft-vocab /mnt/ssd/models/draft-vocab-32k.json` (verified `0` diff across all `248,320` tokens between Qwen4 and Cyber-Tiel): **`26.07 - 27.46 tok/s`** code (`acc 0.805-0.828`, `temp=0.25`), `19.71 tok/s` (`acc 156/294 = 0.531`) on `prompt2.txt` prose. Without LoRA (`LORA=none`), acceptance was slightly lower (`0.782` code / `0.525` prose -> `26.38 / 19.92 tok/s`), proving the low prose acceptance is intrinsic to the shipped `AD-Q4_K_M` `blk.40` mismatch + stochastic `T=0.25`, not caused by `Repair-LoRA`.
-  - Negative MTP configs: `full n-max 3 p-min 0.45` (`17.68/18.01` prose, `23.86` code), `dv48k` (`18.36/20.59` prose, `234.4` prefill), `dv32k -ub 32` (`108.6 tok/s` prefill).
+  - `mtp-ub2048-fulln2` (`-n-max 2 -p-min 0.40`, `MTP=1`): `24.81 / 25.34 tok/s` code (`acc 0.821-0.828`, `len 2.51-2.55`), `19.01 / 22.44` prose, `255.6 tok/s` prefill. With `--spec-draft-vocab /mnt/ssd/models/draft-vocab-32k.json` (verified `0` diff across all `248,320` tokens between Qwen4 and Cyber-Tiel) and memory-safe `-ub 1024 -b 1024 -ctk q8_0 -ctv q8_0` (needed when `blk.40` + `mmproj` F16 co-reside within `30.99 GiB`), **`n-max 2, p-min 0.50`** outperformed `0.35/0.40/0.45/0.55` and `n-max 3/4`: **`25.71 tok/s`** 5-rep median (`26.34` 3-rep median, `27.20` peak; `acc 0.890-0.901`) on `prompt-8k.txt` (`T=0.25`) and **`21.04 - 21.34 tok/s`** (`acc 0.692-0.712`, matching plain) on `prompt2.txt` prose (`T=0.25`). Earlier `d2-p0.40` without LoRA (`LORA=none`) read `0.782` code / `0.525` prose (`26.38 / 19.92 tok/s`), proving prose acceptance variance is intrinsic to `AD-Q4_K_M` `blk.40` + `T=0.25`, not caused by `Repair-LoRA`.
+  - Negative MTP configs: `d3-p0.35` (`24.42` code / `19.21` prose), `d3-p0.40` (`24.38` code / `19.62` prose), `d3-p0.45` (`24.93` code / `20.27` prose), `d2-p0.55` (`25.55` code / `20.64` prose), `full n-max 3 p-min 0.45` (`17.68/18.01` prose, `23.86` code), `dv48k` (`18.36/20.59` prose, `234.4` prefill), `dv32k -ub 32` (`108.6 tok/s` prefill), and `MTP=1` + `f16` KV + `-ub 2048` + `mmproj` (OOMs by `~858 MiB` when `blk.40` co-loads).
+
+### 2.10. Second Optimization Pass: `dsv4-hc` `vec4`, WMMA v3 + Per-Type Threshold, Volta GDN WMMA, `MUL_MAT_ID` `q8_1` Cache, 2D Tiled `concat`, and `moe_weighted_reduction` `vec4`
+- **`dsv4-hc.cu` (`vec4` 1-pass HC Pre/Post):** `dsv4_hc_pre_vec4_f32` (`112.4 GB/s`) and `dsv4_hc_post_hc4_vec4_f32` (`108.4 GB/s`) read `residual` and `x` once per `float4` instead of 4x scalar. Prefill rose `306.09 -> 315.8 tok/s` (`pp2k`) and `311.86 -> 318.1 tok/s` (`pp9.5k`); decode nudged `21.37 -> 21.47 tok/s`.
+- **Volta WMMA MoE v3 & Per-Type Thresholds (`mmq-volta-wmma.cuh`):** Widened tile to `BN_OUT=128, J_TOK=64` with `__launch_bounds__(256, 2)`, `uint4` 16-byte global header+qs loads, register prefetch overlapping `wmma::mma_sync`, and fixed `Q6_K` `2*is_hi`. `opbench` (`OPBENCH_FILL=1 OPBENCH_SUM=1`, `tok=2048`): `Q4_K 2048x512` `17.956 -> 13.547 ms` (`-24.6%`, `ncu` `17.01 -> 12.58 ms`, smem bank conflicts `-62.7%`, tensor active `26.58% -> 35.96%`, exact hash `74672903`); `Q5_K 2048x512` `19.413 -> 15.281 ms` (`-21.3%`, hash `0636ec66`); `Q5_K 512x2048` `21.955 -> 17.875 ms` (`-18.6%`, hash `3738ee05`). Crossover sweep lowered thresholds from `48` to `avg_cols >= 24` (`Q4_K`, `-21.0%` at `tok=768`, `-33.4%` at `tok=1024`) and `avg_cols >= 32` (`Q5_K`, `-11.5%` to `-26.7%` at `tok=1024`). Rejected `(256, 3)` (`27.064 ms`, register spill) and `Q6_K` WMMA (`26.719 vs 25.269 ms`). E2E prefill rose `315.8 -> 339.6 tok/s` (`pp2k`) and `318.1 -> 344.7 tok/s` (`pp9.5k`).
+- **Volta FP16 GDN Chunked MMA (`gated-delta-net-mma.cu`):** Implemented `gdn_single_volta<32, 32>` single-pass FP16 `wmma` with FP32 `state_frag`, `2 CTAs/SM` (`GGML_CUDA_VOLTA_GDN_WMMA=0/1`). Rejected `hi+lo` 3-MMA (`20.556-24.112 ms` vs `16.415 ms` scalar). Single-FP16 runs `16.415 -> 9.457 ms` (**1.74x** faster), standalone `T=2044` parity `attn_out max_abs=7.6e-6 rel_max=0.00058`, `state max_abs=5.4e-5 rel_max=0.00039`, `llama-perplexity` (`prompt-32k.txt --chunks 8 -ub 512`) `1.9502 +/- 0.07537` vs scalar `1.9460 +/- 0.07522` (`+0.21%`, within noise). E2E prefill jumped `339.6 -> 365.7 tok/s` (`pp2k`) and `344.7 -> 370.9 tok/s` (`pp9.5k`).
+- **`MUL_MAT_ID` `src1` `Q8_1` Cache (`ggml-cuda.cu`):** Factored `ggml_cuda_get_or_quantize_q8_1` and enabled `tls_src1_conv_cache` on `MUL_MAT_ID`, removing 40 redundant `quantize_q8_1` launches per pass (`pp9.5k -> 372.1 tok/s`, decode `21.52-21.57 tok/s`).
+- **2D Super-Tiled `concat_copy_slice_transpose_01` & `float4` `moe_weighted_reduction` (`concat.cu`, `moe-weighted-reduction.cu`):** Post-GDN `nsys` showed `concat_copy_slice_transpose_01` (`grid=(64,256,1)`, `49 KB`-strided `src` x `8 KB`-strided `dst`) stalled at `7.02 ms/call` (`221 ms` across 31 calls = `19 GB/s`) due to TLB/row-span thrashing, while `moe_weighted_reduction<float>` (`91.65 ms`, `2.20 ms/call`) used scalar loads. Adding `gx=min(4,nx), gy=min(8,ny)` 2D super-tile ordering in `concat.cu` and `moe_weighted_reduction_f32_vec4` (`1.644 -> 1.345 ms` standalone `112 GB/s`, `0.00e+00` diff) lifted `pp9.5k` to `383.3 tok/s` (`-ub 1536` tested slower at `357.5 / 373.4 tok/s`).
 
 ---
 
 ## 3. Comprehensive Verification & ServerBench
 
-- **Final `plain` 5-rep verification** (`-c 16384 -ub 2048 -b 2048 -t 4 -tb 4 --poll 50 -ctk f16 -ctv f16 -fa on --spec-type none`, LoRA + mmproj attached):
-  - Decode `temp=0.0`: `20.96, 21.41, 21.44, 21.35, 21.37` -> **21.37 tok/s** median (coherent output verified).
-  - Decode `temp=0.25`: `21.17, 20.95, 21.09, 21.11, 21.17` -> **21.11 tok/s** median (coherent output verified).
-  - Prefill (`cache_prompt=false`, rep 2): `572` tok = **257.46 tok/s** (`2,227.8 ms`); `2,387` tok = **306.09 tok/s** (`7,809.3 ms`); `9,571` tok = **311.86 tok/s** (`30,714 ms`); `12,918` tok = **311.64 tok/s** (`41,488 ms`).
-  - Long-context decode (`12,918` tok, `200` pred, `temp=0.25`): **20.43 tok/s** (`311.78 tok/s` prefill, coherent C++ output, **0 graph reallocs**).
-  - Live multimodal vision (`/v1/chat/completions`, 128x128 PNG red circle on blue background, `temp=0.25`): `usage={prompt_tokens: 54, completion_tokens: 67}` -> `"A red circle on a blue background."`
+- **Final `plain` (`MTP=0`) verification** (`-c 16384 -ub 2048 -b 2048 -t 4 -tb 4 --poll 50 -ctk f16 -ctv f16 -fa on --spec-type none`, LoRA + mmproj attached):
+  - Decode `NPRED=400`, `temp=0.0` (5 reps, `prompt2.txt`): `21.27, 21.81, 21.67, 21.73, 21.79` -> **21.73 tok/s** median (`21.76` warm median, coherent).
+  - Decode `NPRED=400`, `temp=0.25` (5 reps, `prompt2.txt`): `21.15, 21.32, 21.25, 21.18, 21.26` -> **21.25 tok/s** median (coherent).
+  - Prefill (`cache_prompt=false`, warm mean of reps 2-3): `590` tok = **285.7 tok/s** (`2,070 ms` TTFT); `2,385` tok = **374.2 tok/s** (`6,381 ms` TTFT); `9,563` tok = **391.3 tok/s** (`391.6` rep3, `24,461 ms` TTFT); `13,739` tok = **389.7 tok/s** (`35,275 ms` TTFT).
+  - Long-context decode (`12,918` tok, `200` pred, `temp=0.25`, earlier pass): **20.43 tok/s** (`0` graph reallocs).
+  - Live multimodal vision (`/v1/chat/completions`, `media/matmul.png`, `temp=0.25`): `2,116` prompt+image tokens (`17,184.5 ms`), `355` tokens generated at **20.73 tok/s** with accurate row-/column-major diagram summary.
+- **Final `MTP=1` Coding Verification** (`run-qwen4-35b-a3b.sh`, `-c 16384 -ub 1024 -b 1024 -ctk q8_0 -ctv q8_0 --spec-draft-n-max 2 --spec-draft-p-min 0.50 --spec-draft-vocab /mnt/ssd/models/draft-vocab-32k.json`, LoRA + mmproj attached, `temp=0.25`, `NPRED=400`, 5 reps):
+  - `code8k` (`prompt-8k.txt`): `24.50, 25.57, 26.04, 25.71, 27.20` -> **25.71 tok/s** median, **0.890** median acceptance (`26.34 tok/s` / `0.901` acc in 3-rep sweep).
+  - `prose` (`prompt2.txt`): `20.19, 21.04, 20.42, 21.25, 26.94` -> **21.04 tok/s** median, **0.712** median acceptance (matches plain decode without regression).
 - **ServerBench (`bench/serverbench_eval.py`, `serverbench_coding_sessions.json`, `sudo tegrastats`):**
   - Duration `73.05 s`, `14,129` gross tokens (**193.42 gross tok/s**), Mean Power **35.42 W**, Total Energy **2,553.00 J** (**5.53 gross tok/J**), `p90 TTFT 27.845 s`, `p90 TPOT 53.22 ms` (`0%` attainment against Cyber-Tiel's 45 ms TPOT / 6 s TTFT bars).
 
@@ -120,5 +130,5 @@ Under verified `MAXN` clocks (`GPU 1,377 MHz`, `EMC 2,133 MHz FreqOverride=1`, `
      - Non-MoE compute + host: **`4,929 ms`** (`1,338 ms` dense `cuBLAS` FP16/FP32 GEMMs + `822 ms` `gated_delta_net_cuda` + `317 ms` `dsv4_hc_pre/post` + `236 ms` `flash_attn_ext_f16` + `181 ms` `concat_transpose_01` + `240 ms` `rms_norm`/`ssm_conv` + `~1,795 ms` elementwise/PLE/CPU gap).
    - Even if MoE took **0.00 ms**, the remaining non-MoE layers alone cap `2,207`-token prefill at **`~448 tok/s`** (over `2x` slower than the `<= 2.21 s` needed for `1,000 tok/s`). Only lossy token pruning (e.g., training a Layer-3 TokenGate adapter + LoRA off-device, absent for `qwen4exp`) can cross `1,000 tok/s` on long documents.
 
-3. **Remaining Local Marginal Headroom (Future):**
-   - Volta FP16 `wmma` chunked `gated_delta_net` (`822 ms` -> ~`350 ms`) and shrinking only `blk.40` (`Q8_0 -> Q3_K`, zero trunk drift) could nudge exact `pp2k` toward ~`350-380 tok/s` and coding `MTP=1` toward ~`28-29 tok/s`, still far below `50` / `1000 tok/s`.
+3. **Hardware Wall & Margin Summary:**
+   - Single-pass `AD-Q4_K_M` (`3.181 GB` active reads vs `110 GB/s` DRAM) bounds plain decode near `~21-28 tok/s` and coding `MTP=1` (`25.7-27.5 tok/s`); reaching `35-50 tok/s` decode or `1,000 tok/s` prefill requires off-device weight/head/TokenGate retraining unavailable locally (`ml` T4 out of bounds). Meanwhile prefill jumped `221 -> 391.3 tok/s` (`9.5k`, `+77%`), right up against the Xavier compute/DRAM roof (`390 tok/s` flat through `13.7k`).

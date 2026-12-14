@@ -20,7 +20,7 @@ Each script embeds verified hardware flags discovered and validated through empi
 | [`run-spark-4b.sh`](run-spark-4b.sh) | `8085` | Spark 4.0B Dense | Q8_0 (4.38 GB) | Ultra-Fast Edge LLM | Sub-80ms decode latency, <5 GB VRAM |
 | [`run-embeddinggemma-2.sh`](run-embeddinggemma-2.sh) | `8086` | EmbeddingGemma-2 + Vision | Q8_0 (310 MB) | Multimodal Embedding | Text + image vector search (/v1/embeddings) |
 | [`run-k2-horizon-4b.sh`](run-k2-horizon-4b.sh) | `8087` | K2-Horizon Dense 5.06B | Q4_K_M (2.93 GiB) | Fast Dense LLM (`f16` KV) | **30.61 tok/s** decode, **771.7 tok/s** prefill (`pp2048`) |
-| [`run-qwen4-35b-a3b.sh`](run-qwen4-35b-a3b.sh) | `8088` | Qwen4 35B A3B (`qwen4exp`) + LoRA + Vision | Q4_K_M (38.54 GB, 14.08 GB lazy) | Hybrid GDN+QSA Multimodal Chat (`f16` KV) | **21.37 tok/s** decode (`T=0`), **21.11 tok/s** (`T=0.25`), **312-319 tok/s** prefill (`25.3 tok/s` code w/ `MTP=1`) |
+| [`run-qwen4-35b-a3b.sh`](run-qwen4-35b-a3b.sh) | `8088` | Qwen4 35B A3B (`qwen4exp`) + LoRA + Vision | Q4_K_M (38.54 GB, 14.08 GB lazy) | Hybrid GDN+QSA Multimodal Chat (`f16` KV) | **21.73 tok/s** decode (`T=0`), **21.25 tok/s** (`T=0.25`), **374-391 tok/s** prefill (`25.7+ tok/s` code w/ `MTP=1`) |
 
 To list all available runners in terminal:
 ```bash
@@ -222,11 +222,11 @@ All scripts adhere to a uniform, robust convention:
   - QSA sparse `kv_rows` FlashAttention enabled on Volta `sm_72` (`fattn.cu`, `fattn-tile.cuh`, `fattn-mma-f16.cuh`).
   - BF16 direct depthwise conv enabled on CUDA (`conv2d-dw.cu`, `ggml-cuda.cu`).
   - Coalesced 1-thread-per-row small-K MMVF for `output.weight.lora_b` (`K=8, N=248320`, `2.05 ms -> <0.1 ms`, `mmvf.cu`).
-  - Volta MoE unfusion (`Q4_K`/`Q5_K`/`Q6_K` in `fusion.cu`) + selective `halve_iters` (`mmvq.cu`: `21.37 tok/s` `T=0`, `21.11 tok/s` `T=0.25`, `20.43 tok/s` at 12.9k ctx).
-  - Coalesced 32x32 shared-memory transpose `concat_non_cont` (`concat.cu`, `28.07 ms -> <1.6 ms`, `+12.2%` prefill).
-  - Volta FP16 Tensor Core WMMA MoE (`mmq-volta-wmma.cuh`, `Q4_K`/`Q5_K` at `avg_cols >= 48` -> `306-319 tok/s` prefill flat through 12.9k).
-  - Eager `cuBLAS` handle init at `ggml_backend_cuda_init` (`ggml-cuda.cu`), eliminating the `5.41s` cold first-prompt `cudaFree` stall.
-  - `-t 4 -tb 4 --poll 50 -ub 2048 -b 2048` (optional coding `MTP=1` with `-n-max 2 -p-min 0.40` hits `24.81-25.34 tok/s` on code).
+  - Volta MoE unfusion (`Q4_K`/`Q5_K`/`Q6_K` in `fusion.cu`) + selective `halve_iters` (`mmvq.cu`: `21.73 tok/s` `T=0`, `21.25 tok/s` `T=0.25`, `20.43 tok/s` at 12.9k ctx).
+  - `vec4` `dsv4-hc.cu` (`108-112 GB/s`), `vec4` `moe-weighted-reduction.cu` (`112 GB/s`), and 2D super-tiled `concat_copy_slice_transpose_01` (`concat.cu`).
+  - Volta FP16 Tensor Core WMMA MoE v3 (`mmq-volta-wmma.cuh`, `Q4_K >= 24`, `Q5_K >= 32`) + Volta FP16 GDN `gdn_single_volta<32, 32>` (`1.74x`, `gated-delta-net-mma.cu`) -> `374.2-391.3 tok/s` prefill through `13.7k` tokens (`+77%` vs QSA baseline).
+  - `MUL_MAT_ID` `q8_1` activation cache & eager `cuBLAS` handle init at `ggml_backend_cuda_init` (`ggml-cuda.cu`), eliminating the `5.41s` cold first-prompt `cudaFree` stall.
+  - `-t 4 -tb 4 --poll 50 -ub 2048 -b 2048` (optional coding `MTP=1` defaults to `-ctk q8_0 -ctv q8_0 -ub 1024 -b 1024 -n-max 2 -p-min 0.50` w/ `draft-vocab-32k.json`: `25.71 tok/s` median / `27.20` peak on code at `0.890` acc, `21.04` on prose).
 - **Test Request:**
   ```bash
   curl -s -X POST http://127.0.0.1:8088/completion \

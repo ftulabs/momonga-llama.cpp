@@ -27,6 +27,33 @@ static __global__ void moe_weighted_reduction(const T *     __restrict__ experts
     dst[token * n_embd + col] = ggml_cuda_cast<T>(sum);
 }
 
+static __global__ void moe_weighted_reduction_f32_vec4(const float * __restrict__ experts,
+                                                       const float * __restrict__ weights,
+                                                       float *       __restrict__ dst,
+                                                       const int64_t              n_embd,
+                                                       const int                  n_expert_used) {
+    const int64_t token = blockIdx.x;
+    const int64_t col4  = ((int64_t) blockIdx.y * blockDim.x + threadIdx.x) * 4;
+    if (col4 >= n_embd) {
+        return;
+    }
+
+    const uint64_t first_row = (uint64_t) token * n_expert_used;
+    const float    w0        = weights[first_row];
+    const float4   v0        = *reinterpret_cast<const float4 *>(experts + first_row * n_embd + col4);
+    float4         sum       = make_float4(v0.x * w0, v0.y * w0, v0.z * w0, v0.w * w0);
+
+    for (int expert = 1; expert < n_expert_used; ++expert) {
+        const float  we = weights[first_row + expert];
+        const float4 ve = *reinterpret_cast<const float4 *>(experts + (first_row + expert) * n_embd + col4);
+        sum.x += ve.x * we;
+        sum.y += ve.y * we;
+        sum.z += ve.z * we;
+        sum.w += ve.w * we;
+    }
+    *reinterpret_cast<float4 *>(dst + token * n_embd + col4) = sum;
+}
+
 template <typename T>
 static void launch_moe_weighted_reduction(const T *     experts,
                                           const float * expert_scale,
@@ -65,6 +92,14 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     if (experts->type == GGML_TYPE_BF16) {
         launch_moe_weighted_reduction((const nv_bfloat16 *) experts->data, expert_scale_d, (const float *) weights->data,
                                       (nv_bfloat16 *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+    } else if (expert_scale == nullptr && n_expert_used > 0 && (n_embd & 3) == 0 &&
+               ((uintptr_t) experts->data & 15) == 0 && ((uintptr_t) dst->data & 15) == 0) {
+        constexpr int threads = 256;
+        const int64_t n_embd4 = n_embd / 4;
+        const dim3    blocks(n_tokens, (n_embd4 + threads - 1) / threads, 1);
+        moe_weighted_reduction_f32_vec4<<<blocks, threads, 0, stream>>>(
+            (const float *) experts->data, (const float *) weights->data, (float *) dst->data, n_embd,
+            (int) n_expert_used);
     } else {
         launch_moe_weighted_reduction((const float *) experts->data, expert_scale_d, (const float *) weights->data,
                                       (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);

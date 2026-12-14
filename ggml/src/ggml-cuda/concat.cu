@@ -289,6 +289,8 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 
 // Coalesced shared-memory transpose tile for dim == 0 slice whose dim 1 is contiguous (nb1 == sizeof(T))
 // and dst dim 0 is contiguous (dst->nb[0] == sizeof(T)).
+// Uses a 2D super-tile ordering (gx x gy blocks per group) when launched via grid.z=0 mode (gx > 0)
+// so concurrent CTAs stay localized in both strided src rows and strided dst rows (L2/TLB friendly).
 template <typename T>
 static __global__ void __launch_bounds__(256)
     concat_copy_slice_transpose_01(
@@ -304,14 +306,64 @@ static __global__ void __launch_bounds__(256)
           uint64_t   dst_nb1,
           uint64_t   dst_nb2,
           uint64_t   dst_nb3,
-           int64_t   dst_x_off) {
+           int64_t   dst_x_off,
+           int64_t   gx,
+           int64_t   gy,
+           int64_t   n_gx) {
     constexpr int TILE = 32;
     constexpr int BLOCK_ROWS = 8;
     constexpr int PAD = sizeof(T) < 4 ? (4 / (int) sizeof(T)) : 1;
     __shared__ T tile[TILE][TILE + PAD];
 
-    const int64_t x_base = (int64_t) blockIdx.x * TILE;
+    const int64_t nx_tiles = (src_ne0 + TILE - 1) / TILE;
+    const int64_t ny_tiles = (ne1 + TILE - 1) / TILE;
     const int64_t total_slices = ne2 * ne3;
+
+    if (gx > 0) {
+        const int64_t group_size  = gx * gy;
+        const int64_t group_idx   = (int64_t) blockIdx.x / group_size;
+        const int64_t local_idx   = (int64_t) blockIdx.x % group_size;
+        const int64_t group_x     = group_idx % n_gx;
+        const int64_t group_y     = group_idx / n_gx;
+        const int64_t tile_x      = group_x * gx + (local_idx % gx);
+        const int64_t tile_y      = group_y * gy + (local_idx / gx);
+        if (tile_x >= nx_tiles || tile_y >= ny_tiles) {
+            return;
+        }
+
+        const int64_t x_base = tile_x * TILE;
+        const int64_t y_base = tile_y * TILE;
+        const int64_t slice  = blockIdx.y;
+        const int64_t i2     = slice % ne2;
+        const int64_t i3     = slice / ne2;
+        const char * src_slice = src + i3 * src_nb3 + i2 * src_nb2;
+        char       * dst_slice = dst + i3 * dst_nb3 + i2 * dst_nb2;
+
+        const int64_t i1_r = y_base + threadIdx.x;
+        if (i1_r < ne1) {
+            #pragma unroll
+            for (int k = 0; k < TILE; k += BLOCK_ROWS) {
+                const int64_t i0_r = x_base + threadIdx.y + k;
+                if (i0_r < src_ne0) {
+                    tile[threadIdx.y + k][threadIdx.x] = ((const T *)(src_slice + i0_r * src_nb0))[i1_r];
+                }
+            }
+        }
+        __syncthreads();
+        const int64_t i0_w = x_base + threadIdx.x;
+        if (i0_w < src_ne0) {
+            #pragma unroll
+            for (int k = 0; k < TILE; k += BLOCK_ROWS) {
+                const int64_t i1_w = y_base + threadIdx.y + k;
+                if (i1_w < ne1) {
+                    ((T *)(dst_slice + i1_w * dst_nb1))[dst_x_off + i0_w] = tile[threadIdx.x][threadIdx.y + k];
+                }
+            }
+        }
+        return;
+    }
+
+    const int64_t x_base = (int64_t) blockIdx.x * TILE;
 
     for (int64_t slice = blockIdx.z; slice < total_slices; slice += gridDim.z) {
         const int64_t i2 = slice % ne2;
@@ -381,16 +433,34 @@ static bool concat_dim0_try_fast_transpose(
         }
         if (s->nb[1] == sizeof(T) && s->nb[0] != sizeof(T)) {
             const dim3 block(32, 8, 1);
-            const dim3 grid(
-                (unsigned int) ((s->ne[0] + 31) / 32),
-                (unsigned int) std::min<int64_t>((dst->ne[1] + 31) / 32, 65535),
-                (unsigned int) std::min<int64_t>(dst->ne[2] * dst->ne[3], 65535));
-            concat_copy_slice_transpose_01<T><<<grid, block, 0, stream>>>(
-                (const char *) s->data, (char *) dst->data,
-                s->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
-                s->nb[0], s->nb[2], s->nb[3],
-                dst->nb[1], dst->nb[2], dst->nb[3],
-                dst_x_off);
+            const int64_t nx_tiles = (s->ne[0] + 31) / 32;
+            const int64_t ny_tiles = (dst->ne[1] + 31) / 32;
+            const int64_t total_slices = dst->ne[2] * dst->ne[3];
+            const int64_t gx = std::min<int64_t>(4, nx_tiles);
+            const int64_t gy = std::min<int64_t>(8, ny_tiles);
+            const int64_t n_gx = (nx_tiles + gx - 1) / gx;
+            const int64_t n_gy = (ny_tiles + gy - 1) / gy;
+            const int64_t total_blocks = n_gx * n_gy * gx * gy;
+            if (total_slices <= 65535 && total_blocks <= INT32_MAX) {
+                const dim3 grid((unsigned int) total_blocks, (unsigned int) total_slices, 1);
+                concat_copy_slice_transpose_01<T><<<grid, block, 0, stream>>>(
+                    (const char *) s->data, (char *) dst->data,
+                    s->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+                    s->nb[0], s->nb[2], s->nb[3],
+                    dst->nb[1], dst->nb[2], dst->nb[3],
+                    dst_x_off, gx, gy, n_gx);
+            } else {
+                const dim3 grid(
+                    (unsigned int) nx_tiles,
+                    (unsigned int) std::min<int64_t>(ny_tiles, 65535),
+                    (unsigned int) std::min<int64_t>(total_slices, 65535));
+                concat_copy_slice_transpose_01<T><<<grid, block, 0, stream>>>(
+                    (const char *) s->data, (char *) dst->data,
+                    s->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+                    s->nb[0], s->nb[2], s->nb[3],
+                    dst->nb[1], dst->nb[2], dst->nb[3],
+                    dst_x_off, 0, 0, 0);
+            }
         } else {
             const uint32_t total = (uint32_t) (s->ne[0] * dst->ne[1] * dst->ne[2] * dst->ne[3]);
             const uint3 ne0_fd = init_fastdiv_values((uint64_t) s->ne[0]);
