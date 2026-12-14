@@ -277,6 +277,9 @@ public:
     // cells are kept); set by llama_memory_hybrid_tg::set_phase for the BOTTOM phase
     void set_mask_window(uint32_t n) { mask_window = n; }
 
+    // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
+    void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
+
 private:
     uint32_t mask_window = 0;
     const llama_model & model;
