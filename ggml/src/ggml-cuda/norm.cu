@@ -1085,8 +1085,10 @@ static void launch_rms_norm_mul_fast(
         LAUNCH_FAST_RMS(512, 1);
     } else if (n4 <= 1024) {
         LAUNCH_FAST_RMS(1024, 1);
+    } else if (n4 <= 2048) {
+        LAUNCH_FAST_RMS(512, 4);
     } else {
-        LAUNCH_FAST_RMS(1024, 4);
+        LAUNCH_FAST_RMS(512, 8);
     }
 #undef LAUNCH_FAST_RMS
 }
