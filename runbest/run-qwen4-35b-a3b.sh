@@ -24,7 +24,7 @@
 #   - Eager cuBLAS initialization at backend init (eliminates 5.4s cold TTFT stall)
 #   - Throughput (plain): 21.37 tok/s (T=0) / 21.11 tok/s (T=0.25) decode,
 #     20.43 tok/s at 12.9k context, 306-319 tok/s prefill (flat 2k -> 12.9k tokens)
-#   - Optional coding MTP (MTP=1): 24.8-25.3 tok/s on code (n-max 2, p-min 0.40)
+#   - Optional coding MTP (MTP=1): 27.46 tok/s on code w/ draft-vocab-32k (n-max 2, p-min 0.40)
 #
 # Usage:
 #   ./run-qwen4-35b-a3b.sh              # Default plain profile (16k ctx, port 8088)
@@ -80,6 +80,7 @@ if [ "$MMPROJ" != "none" ] && [ -n "$MMPROJ" ] && [ -f "$MMPROJ" ]; then
 fi
 
 SPEC_ARGS=(--spec-type none)
+DRAFT_VOCAB=${DRAFT_VOCAB:-"/mnt/ssd/models/draft-vocab-32k.json"}
 if [ "$MTP" = "1" ]; then
   SPEC_ARGS=(
     --spec-type draft-mtp
@@ -88,6 +89,9 @@ if [ "$MTP" = "1" ]; then
     --spec-draft-p-min "${DRAFT_PMIN:-0.40}"
     --spec-draft-p-split 0.1
   )
+  if [ "$DRAFT_VOCAB" != "none" ] && [ -n "$DRAFT_VOCAB" ] && [ -f "$DRAFT_VOCAB" ]; then
+    SPEC_ARGS+=(--spec-draft-vocab "$DRAFT_VOCAB")
+  fi
 fi
 
 echo "================================================================="

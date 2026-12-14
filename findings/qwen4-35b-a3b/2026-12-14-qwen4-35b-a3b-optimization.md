@@ -18,7 +18,7 @@
 | Decode `NPRED=400`, `temp=0.0` (5 reps, `prompt2.txt`) | 18.57 tok/s | **21.37 tok/s** (peak 21.64-21.73 in flag A/B) | **+15.1%** |
 | Decode `NPRED=400`, `temp=0.25` (5 reps, `prompt2.txt`) | 18.51 tok/s | **21.11 tok/s** (21.52 on `plain-f16` code/prose) | **+14.0%** |
 | Long-context decode (~12-13k ctx, `temp=0.25`) | ~17.85 tok/s (after QSA FA) | **20.43 tok/s** (at 12,918 tokens, 0 reallocs) | **+14.5%** |
-| Optional Coding MTP (`MTP=1`, `n-max 2, p-min 0.40`, code `temp=0.25`) | 17.75 tok/s (`n-max 6 p-min 0.5`) | **24.81 - 25.34 tok/s** (acc 0.821-0.828, len 2.51-2.55) | **+39.8%** vs MTP baseline |
+| Optional Coding MTP (`MTP=1`, `n-max 2, p-min 0.40`, code `temp=0.25`) | 17.75 tok/s (`n-max 6 p-min 0.5`) | **26.07 - 27.46 tok/s** w/ `draft-vocab-32k.json` (`24.81-25.34` full vocab; acc 0.805-0.828) | **+50%** vs MTP baseline |
 | Prefill `pp2k` (`~2,387` tok, `cache_prompt=false`) | 275.68 tok/s (259.1 w/ QSA FA) | **306.09 - 316.86 tok/s** | **+18.1% - +22.3%** vs QSA |
 | Prefill `pp9.5k` (`~9,571` tok, `cache_prompt=false`) | 276.37 tok/s (259.1 w/ QSA FA) | **311.86 - 319.06 tok/s** | **+20.4% - +23.1%** vs QSA |
 | Prefill `pp12.9k` (`12,918` tok, `cache_prompt=false`) | ~259.77 tok/s | **311.64 tok/s** (flat curve) | **+20.0%** |
@@ -50,7 +50,7 @@
 
 ### 2.5. Volta MoE Unfusion + Selective `halve_iters` MMVQ (`fusion.cu`, `mmvq.cu`)
 - **Problem:** Fused `up+gate` MMVQ on Volta `sm_72` for `Q4_K`/`Q5_K`/`Q6_K` hurt occupancy and shared/register limits (`83 us` vs `55 us` on `Q4_K`, `105 us` vs `69 us` on `Q5_K`), and wide `nwarps` MMVQ slowed `Q5_K`/`Q6_K` MoE down projections (`122 -> 74.5 us` with `halve_iters`) and `Q8_0` intermediate dense projections (`N=2048..8192`).
-- **Fix:** Unfused `Q4_K`/`Q5_K`/`Q6_K` on Volta for `MUL_MAT` and `MUL_MAT_ID` in `fusion.cu:171-178`; implemented `volta_should_halve()` in `mmvq.cu:1400-1411` (`Q4_K`, `Q5_K`, `Q6_K` when `blocks_per_row_x < cover_q6k`, and `Q8_0` when `(nrows_x > 512 && nrows_x < 65536) || has_fusion` — keeping `N=260` `hc_*_down_inject` and `N=248320` `output.weight` on `small_k`).
+- **Fix:** Unfused `Q4_K`/`Q5_K`/`Q6_K` on Volta for `MUL_MAT` and `MUL_MAT_ID` in `fusion.cu:171-178`; implemented `volta_should_halve()` in `mmvq.cu:1400-1411` (`Q4_K`, `Q5_K`, `Q6_K` when `blocks_per_row_x < cover_q6k`, and `Q8_0` when `(nrows_x > 512 && nrows_x < 65536) || has_fusion` -- keeping `N=260` `hc_*_down_inject` and `N=248320` `output.weight` on `small_k`).
 - **Measured:** Decode jumped from `19.29 / 19.24 tok/s` -> **`21.59 / 21.28 tok/s`** (+16.3% / +15.0% cumulative!). Note: standalone `opbench` had suggested `Q8_0` `HALVE=1` lost slightly at `N=260`/`248320`, while end-to-end `llama-server` proved selective `Q8_0` `512 < N < 65536` saves `-1.38 ms/pass`, beating both blanket `SMALLK` (`21.00`) and blanket `HALVE` (`21.38`).
 
 ### 2.6. Coalesced Tiled Transpose `concat_non_cont` (`ggml/src/ggml-cuda/concat.cu`)
@@ -87,7 +87,7 @@
 - **MTP (`draft-mtp`) vs Plain (`-ub 2048 -b 2048`):**
   Unlike Cyber-Tiel, Qwen4 has **no decode cliff at `-ub 2048`** (`24.8-25.6 tok/s` code vs `108.6` prefill at `-ub 32` -> `-ub 32` is obsolete here). However, MTP still adds `+1.68s` (`255.6 vs 311.3 tok/s`) on 2k prefill and drops prose below/near plain (`18.5-22.4` variable) while winning decisively on code:
   - `plain` (`--spec-type none`, default): `21.37` (`T=0`), `21.11` (`T=0.25`), `306-319 tok/s` prefill.
-  - `mtp-ub2048-fulln2` (`-n-max 2 -p-min 0.40`, `MTP=1`): **`24.81 / 25.34 tok/s`** code (`acc 0.821-0.828`, `len 2.51-2.55`), `19.01 / 22.44` prose, `255.6 tok/s` prefill.
+  - `mtp-ub2048-fulln2` (`-n-max 2 -p-min 0.40`, `MTP=1`): `24.81 / 25.34 tok/s` code (`acc 0.821-0.828`, `len 2.51-2.55`), `19.01 / 22.44` prose, `255.6 tok/s` prefill. With `--spec-draft-vocab /mnt/ssd/models/draft-vocab-32k.json` (verified `0` diff across all `248,320` tokens between Qwen4 and Cyber-Tiel): **`26.07 - 27.46 tok/s`** code (`acc 0.805-0.828`, `temp=0.25`), `19.71 tok/s` (`acc 156/294 = 0.531`) on `prompt2.txt` prose. Without LoRA (`LORA=none`), acceptance was slightly lower (`0.782` code / `0.525` prose -> `26.38 / 19.92 tok/s`), proving the low prose acceptance is intrinsic to the shipped `AD-Q4_K_M` `blk.40` mismatch + stochastic `T=0.25`, not caused by `Repair-LoRA`.
   - Negative MTP configs: `full n-max 3 p-min 0.45` (`17.68/18.01` prose, `23.86` code), `dv48k` (`18.36/20.59` prose, `234.4` prefill), `dv32k -ub 32` (`108.6 tok/s` prefill).
 
 ---
@@ -105,6 +105,20 @@
 
 ---
 
-## 4. Remaining Headroom (Closed / Future Work)
+## 4. Hardware Ceiling Audit (`50 tok/s` Gen & `1000 tok/s` Prefill Gap Analysis)
 
-- **`gated_delta_net_cuda` (`2.12 s` = ~12-14% of remaining prefill):** `ncu` on standalone `T=2048, H=32` measured `23.59 ms` at `63.03%` SM FMA throughput (`86` regs/thread). Faster prefill on GDN requires a Volta FP16 `wmma` chunked `hi+lo` solver (similar to `gated-delta-net-mma.cu`, which targets Ampere `bf16`), left for future work because MoE + cuBLAS already dominate remaining prefill (`~55%+`).
+Under verified `MAXN` clocks (`GPU 1,377 MHz`, `EMC 2,133 MHz FreqOverride=1`, `CPU 2,265.6 MHz`), `nsys` traces (`eba89ca7`) and GGUF weight measurements explain why neither `50 tok/s` decode (`T=0.25`) nor `1,000 tok/s` exact prefill can be reached locally on Xavier without off-device retraining + lossy compression/pruning:
+
+1. **Decode DRAM Wall (`3.181 GB` active/token vs `110 GB/s` LPDDR4x):**
+   - Active weight bytes per 1-token target pass total **`3,180.99 MB` (`3.181 GB`)**: `1,878.67 MB` `Q8_0` dense GDN/QSA + `90.92 MB` F32 + `26.28 MB` BF16 + `540.34 MB` `Q8_0` `output.weight` + `640.29 MB` active MoE (`8/256` of `20,489 MB` `Q4_K`/`Q5_K`/`Q6_K`) + `4.49 MB` norms. Even at **100%** of Xavier's `110 GB/s` sequential DRAM ceiling, single-pass non-speculative decode cannot exceed **`34.6 tok/s`**.
+   - In `nsys` (`16` decode tokens = `792.2 ms` GPU = `49.5 ms/tok`): `mul_mat_vec_q` takes `558.9 ms` (`70.5%`), led by `Q8_0` (`439.4 ms`, `2.42 GB` read at **`88.1 GB/s`** = **80% of physical DRAM ceiling**), `mul_mat_vec_f` `26.7 ms`, `gated_delta_net_cuda` `25.8 ms`, `quantize_q8_1` `24.3 ms`, and `flash_attn_tile` `13.8 ms`.
+   - Reaching `50 tok/s` at `T=0.25` requires BOTH shrinking trunk bytes (`Q8_0 -> Q4_K`/`Q5_K`, `exps -> Q4_K`/`IQ4_XS`) **and** retraining the `915 MB` `blk.40` MTP head against those requantized activations (like Cyber-Tiel's `0.975` greedy `n-max 6`, which even with 26% lighter dense weights, no PLE, and no HC still maxed at `43.97 tok/s` overall / `47.5-48.4` `tg_3s` at `T=0.0`). On Xavier alone (`ml` T4 unavailable), requantizing the trunk collapses `blk.40` acceptance below `0.65`.
+
+2. **Full-Sequence Prefill Compute Floor (`2,207` tokens in `7,763 ms` wall / `6,989 ms` GPU):**
+   - `nsys` breakdown of `2,207`-token prefill (`-ub 2048 -b 2048`):
+     - MoE: **`2,833.7 ms` (`36.5%`)** (`2,154.0 ms` WMMA `Q4_K`/`Q5_K` + `679.7 ms` MMQ `Q6_K` and `163`-tok tail).
+     - Non-MoE compute + host: **`4,929 ms`** (`1,338 ms` dense `cuBLAS` FP16/FP32 GEMMs + `822 ms` `gated_delta_net_cuda` + `317 ms` `dsv4_hc_pre/post` + `236 ms` `flash_attn_ext_f16` + `181 ms` `concat_transpose_01` + `240 ms` `rms_norm`/`ssm_conv` + `~1,795 ms` elementwise/PLE/CPU gap).
+   - Even if MoE took **0.00 ms**, the remaining non-MoE layers alone cap `2,207`-token prefill at **`~448 tok/s`** (over `2x` slower than the `<= 2.21 s` needed for `1,000 tok/s`). Only lossy token pruning (e.g., training a Layer-3 TokenGate adapter + LoRA off-device, absent for `qwen4exp`) can cross `1,000 tok/s` on long documents.
+
+3. **Remaining Local Marginal Headroom (Future):**
+   - Volta FP16 `wmma` chunked `gated_delta_net` (`822 ms` -> ~`350 ms`) and shrinking only `blk.40` (`Q8_0 -> Q3_K`, zero trunk drift) could nudge exact `pp2k` toward ~`350-380 tok/s` and coding `MTP=1` toward ~`28-29 tok/s`, still far below `50` / `1000 tok/s`.
