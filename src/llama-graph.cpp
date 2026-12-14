@@ -1941,13 +1941,11 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 
     ggml_tensor * res = ggml_mul_mat(ctx0, rows ? rows : w, cur_mm);
 
-    if (prec_policy) {
-        prec_policy->apply(res);
-    }
+    prec_policy.apply(res);
 
     // the policy is keyed on the head, not on the copy of its rows
-    if (rows != nullptr && prec_policy && prec_policy->prec_src1.count(w)) {
-        ggml_prec_set_src(res, prec_policy->prec_src1.at(w), 1);
+    if (rows != nullptr && prec_policy.prec_src1.count(w)) {
+        ggml_prec_set_src(res, prec_policy.prec_src1.at(w), 1);
     }
 
     if (w->type == GGML_TYPE_NVFP4) {
@@ -4613,7 +4611,7 @@ llm_graph_input_mem_hybrid_tg * llm_graph_context::build_inp_mem_hybrid_tg(bool 
     auto build_half = [&](const llama_memory_hybrid_context * mctx_half) {
         GGML_ASSERT(mctx_half);
 
-        auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_half->get_recr());
+        auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_half->get_recr());
         auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_half->get_attn());
 
         return std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_half);

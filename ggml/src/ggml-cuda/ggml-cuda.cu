@@ -2842,13 +2842,13 @@ static uint8_t ggml_cuda_mul_mat_direct_kind(const ggml_backend_cuda_context & c
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     const int64_t ne11  = src1->ne[1];
 
-    if (ggml_cuda_should_use_mmvf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11)) {
+    if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
         return GGML_CUDA_DIRECT_BAD;
     }
     if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && node->ne[2] == 1 && node->ne[3] == 1 &&
             src0->type == GGML_TYPE_F32 &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(node) &&
-            ggml_cuda_should_use_mmvf(src1->type, cc, warp_size, src1->ne, src1->nb, 1)) {
+            ggml_cuda_should_use_mmvf(src1, cc, warp_size, 1)) {
         return GGML_CUDA_DIRECT_BAD;
     }
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, false)) {
@@ -2865,7 +2865,7 @@ static uint8_t ggml_cuda_mul_mat_direct_kind(const ggml_backend_cuda_context & c
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, 0)) {
         return GGML_CUDA_DIRECT_BAD;
     }
-    const ggml_type compute_type = ggml_cuda_cublas_compute_type(cc, src0, src1, node);
+    const ggml_type compute_type = ggml_cuda_cublas_compute_type(cc, ctx.device, src0, src1, node);
     if (compute_type == GGML_TYPE_F16 && ggml_is_contiguously_allocated(src1) &&
             src1->nb[0] == sizeof(float) && ggml_is_contiguous(src1) && (src1->ne[0] % 4) == 0) {
         return GGML_CUDA_DIRECT_F16;

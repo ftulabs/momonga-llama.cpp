@@ -29,6 +29,7 @@ llama_memory_hybrid_tg::llama_memory_hybrid_tg(
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
+                     bool   rs_replay,
                      bool   offload,
                      bool   unified,
                             /* layer filters */
@@ -37,12 +38,12 @@ llama_memory_hybrid_tg::llama_memory_hybrid_tg(
     hparams(model.hparams),
     lo(new llama_memory_hybrid(
         model, no_alloc, type_k, type_v, v_trans, kv_size, 0, LLAMA_SWA_TYPE_NONE,
-        type_r, type_s, rs_size, n_seq_max, n_rs_seq, offload, unified,
+        type_r, type_s, rs_size, n_seq_max, n_rs_seq, rs_replay, offload, unified,
         [&](int32_t il) { return il <= hparams.tg_gate_layer && filter_attn(il); },
         [&](int32_t il) { return il <= hparams.tg_gate_layer && filter_recr(il); })),
     hi(new llama_memory_hybrid(
         model, no_alloc, type_k, type_v, v_trans, kv_size, 0, LLAMA_SWA_TYPE_NONE,
-        type_r, type_s, rs_size, n_seq_max, n_rs_seq, offload, unified,
+        type_r, type_s, rs_size, n_seq_max, n_rs_seq, rs_replay, offload, unified,
         [&](int32_t il) { return il >  hparams.tg_gate_layer && filter_attn(il); },
         [&](int32_t il) { return il >  hparams.tg_gate_layer && filter_recr(il); })) {
     GGML_ASSERT(hparams.tg_gate_layer >= 0);

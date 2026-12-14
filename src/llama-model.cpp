@@ -3611,6 +3611,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                             /* n_seq_max         */ cparams.n_seq_max,
                             /* n_rs_seq          */ cparams.n_rs_seq,
+                            /* rs_replay         */ cparams.rs_replay,
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ filter_attn,
@@ -3625,6 +3626,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 std::max((uint32_t) 1, cparams.n_seq_max),
                                 cparams.n_seq_max,
                                 cparams.n_rs_seq,
+                                cparams.rs_replay,
                                 filter_recr);
                     } else if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
                         // Use hybrid-iswa for hybrid models with SWA
