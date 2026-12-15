@@ -310,11 +310,11 @@ static __global__ void mul_mat_vec_f(
                 }
             }
             for (int col2 = tid; col2 < ncols2; col2 += block_size) {
-                const nv_bfloat162 tmpx = x2[col2];
-                [[maybe_unused]] nv_bfloat162 tmpx_gate;
+                const float2 tmpx = ggml_cuda_cast<float2>(x2[col2]);
+                [[maybe_unused]] float2 tmpx_gate = {};
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        tmpx_gate = gate_x2[col2];
+                        tmpx_gate = ggml_cuda_cast<float2>(gate_x2[col2]);
                     }
                 }
 #pragma unroll
@@ -521,6 +521,36 @@ void launch_mul_mat_vec_f_cuda(
             niter_best      = niter;
             block_size_best = block_size;
         }
+    }
+
+    static const int env_bs = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_BS");
+        return e ? atoi(e) : 0;
+    }();
+    static const int env_f32_bs = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_F32_BS");
+        return e ? atoi(e) : 0;
+    }();
+    static const int env_bf16_bs = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_BF16_BS");
+        return e ? atoi(e) : 0;
+    }();
+    int override_bs = env_bs;
+    if constexpr (std::is_same_v<T, float>) {
+        if (env_f32_bs > 0) {
+            override_bs = env_f32_bs;
+        } else if (override_bs == 0 && ncols_dst <= 4 && warp_size == 32 && block_size_best > 64) {
+            override_bs = 64;
+        }
+    } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
+        if (env_bf16_bs > 0) {
+            override_bs = env_bf16_bs;
+        } else if (override_bs == 0 && ncols_dst <= 4 && warp_size == 32) {
+            override_bs = 32;
+        }
+    }
+    if (override_bs >= warp_size && override_bs <= 256 && override_bs % warp_size == 0) {
+        block_size_best = override_bs;
     }
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;

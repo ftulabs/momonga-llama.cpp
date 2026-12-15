@@ -20,11 +20,11 @@
 #   - DFlash2 block-diffusion speculative decoding (DFLASH2=1 default when draft model exists):
 #     hc_mixed tap, 64k+1024 dynamic draft vocab, fused dflash2_conv, SWA inject skip, --backend-sampling
 #   - --cache-ram 0 disables multi-request RAM checkpoint accumulation (~29 GiB UMA safety)
-#   - QSA sparse FlashAttention + BF16/F32 prefill Tensor Core routing + Volta F32 MMVF M<=4
-#   - Dense MMVQ i-outer/j-inner & Turing M=2..4 Q8_0 nwarps=2,Q4_K nwarps=1,rpb=4 + MoE c_nwarps +
+#   - QSA sparse FlashAttention + BF16/F32 prefill Tensor Core routing + Volta F32/BF16 MMVF hoist & bs=64/32 + top_k_rows rank precompute
+#   - Dense MMVQ i-outer/j-inner & Turing M=2..4 Q8_0 nwarps=2,Q4_K nwarps=1,rpb=4 + MoE 2-row sub-warp (c_rows_per_warp=2, nw=2) +
 #     ctx_dft scheduler separation + compact vsub top_k in DFlash2
-#   - Throughput (DFlash2, T=0.25, all 3 attachments): 40.65 tok/s math/code (41.11 T=0),
-#     35.93 tok/s 8k code (34.90 T=0), 28.21 tok/s ServerBench t1, prefill 366.8-387.9 tok/s
+#   - Throughput (DFlash2, T=0.25, all 3 attachments): 40.90 tok/s math/code (40.38 T=0, ABBA 42.62),
+#     34.91-36.88 tok/s 8k code (36.98 T=0), 27.27 tok/s ServerBench t1, prefill 366.0-386.4 tok/s
 #   - Throughput (Plain, DFLASH2=0): 21.73 tok/s (T=0) / 21.25 tok/s (T=0.25),
 #     374.2-391.5 tok/s prefill (2.4k -> 13.7k tokens)
 #

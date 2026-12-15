@@ -172,17 +172,55 @@ static __global__ void top_k_rows_kernel(
     }
     __syncthreads();
 
-    const int64_t e = int64_t(blockIdx.y)*blockDim.x + threadIdx.x;
+    const int64_t e_start = int64_t(blockIdx.y)*blockDim.x;
+    const int64_t e       = e_start + threadIdx.x;
+
+    // Precompute ranks once per unique pick k in this block instead of per-cell (cuts n_blk * ALU work).
+    __shared__ int32_t block_ranks[256];
+    const int64_t k0 = e_start / n_blk;
+    const int64_t top_cells = n_top * n_blk;
+    const int n_k = e_start < top_cells ? int((min(top_cells, e_start + blockDim.x) - 1) / n_blk - k0 + 1) : 0;
+    if (n_k > 0) {
+        if (n_k <= 64) {
+            const int sub = threadIdx.x >> 2;
+            const int l   = threadIdx.x & 3;
+            int32_t r = 0;
+            if (sub < n_k) {
+                const int k = int(k0) + sub;
+                const int32_t p = picks[k];
+                const int nt = int(n_top);
+                for (int j = l; j < nt; j += 4) {
+                    const int32_t pj = picks[j];
+                    r += (pj < p) | ((pj == p) & (j < k));
+                }
+            }
+            const unsigned mask = __activemask();
+            r += __shfl_xor_sync(mask, r, 2);
+            r += __shfl_xor_sync(mask, r, 1);
+            if (sub < n_k && l == 0) {
+                block_ranks[sub] = r;
+            }
+        } else if (int(threadIdx.x) < n_k) {
+            const int k = int(k0) + int(threadIdx.x);
+            const int32_t p = picks[k];
+            const int nt = int(n_top);
+            int32_t r = 0;
+            for (int j = 0; j < nt; ++j) {
+                const int32_t pj = picks[j];
+                r += (pj < p) | ((pj == p) & (j < k));
+            }
+            block_ranks[threadIdx.x] = r;
+        }
+        __syncthreads();
+    }
+
     if (e < n_res) {
         int32_t c = -1;
         int64_t d = e;
-        if (e < n_top*n_blk) {
+        if (e < top_cells) {
             const int64_t k = e / n_blk;
             const int32_t p = picks[k];
-            int64_t r = 0;
-            for (int64_t j = 0; j < n_top; ++j) {
-                r += picks[j] < p || (picks[j] == p && j < k);
-            }
+            const int64_t r = block_ranks[k - k0];
             d = r*n_blk + e % n_blk;
             bool live = p >= 0 && p < n_pick;
             if (live && score) {
@@ -191,8 +229,8 @@ static __global__ void top_k_rows_kernel(
             if (live) {
                 c = blocks ? blocks[(e % n_blk)*sb0 + p*sb1] : p;
             }
-        } else if (e < n_top*n_blk + n_extra) {
-            c = extra[(e - n_top*n_blk)*se0 + i1*se1 + i2*se2 + i3*se3];
+        } else if (e < top_cells + n_extra) {
+            c = extra[(e - top_cells)*se0 + i1*se1 + i2*se2 + i3*se3];
         }
         if (c < 0 || c >= n_kv) {
             c = -1;
