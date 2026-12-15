@@ -1135,7 +1135,7 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
                 if (ampere_mma_available(cc)) {
                     return ne11 <= 3;
                 }
-                if (cc >= GGML_CUDA_CC_TURING) {
+                if (cc >= GGML_CUDA_CC_VOLTA) {
                     return ne11 <= 4;
                 }
                 return ne11 <= 3;

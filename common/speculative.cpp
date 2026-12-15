@@ -3334,6 +3334,11 @@ common_params common_base_params_to_speculative(const common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
     if (has_block_draft) {
+        if (params_spec.n_ubatch <= 0 && result.n_ubatch > 256) {
+            // block-draft models (DFlash/DFlash2/DSpark) only allocate draft logits/extract states per
+            // draft ubatch; inheriting a wide target n_ubatch (e.g. 2048) allocates ~2 GB of draft logits.
+            result.n_ubatch = std::max<int32_t>(256, std::max<int32_t>(1, params_spec.n_max + 1));
+        }
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);
         result.n_outputs_max = params.n_parallel * per_seq;

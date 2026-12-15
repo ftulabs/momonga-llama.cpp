@@ -334,7 +334,7 @@ mul_mat_id_volta_wmma_kernel(
                 if (a_valid) {
                     const int ip    = il >> 1;
                     const int is_hi = il & 1;
-                    const int sc_base = 8 * ip + a_col + 2 * is_hi;
+                    const int sc_base = 8 * ip + a_col + 4 * is_hi;
                     const __half2 d1 = __float2half2_rn(dall * (float) blk->scales[sc_base + 0]);
                     const __half2 d2 = __float2half2_rn(dall * (float) blk->scales[sc_base + 2]);
 

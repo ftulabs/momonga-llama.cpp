@@ -703,6 +703,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             case 2:
             case 3:
             case 4:
+                return table_id == MMVQ_PARAMETERS_TURING ? 4 : 2;
             case 5:
             case 6:
             case 7:
@@ -946,9 +947,9 @@ static __global__ void mul_mat_vec_q(
 #endif
 
 #pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
 #pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
+            for (int j = 0; j < ncols_dst; ++j) {
                 tmp[j][i] += vec_dot_q_cuda(
                     vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
                 if constexpr (has_fusion) {
@@ -1074,11 +1075,15 @@ static __global__ void mul_mat_vec_q(
 // launch-bounds parameter can express blocks per SM. Declaring 32 threads (one warp) and 32 blocks
 // per SM allows up to 64 registers per thread without stack spills while maintaining occupancy.
 // This kernel has few compiled configurations, so the type of dst is a template parameter.
-template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst, bool tok_in_z = false>
+template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst, bool tok_in_z = false, int c_nwarps = 1>
 __launch_bounds__(
-        (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS) ? ggml_cuda_get_physical_warp_size()
-                                                              : get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(),
-        (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS) ? 32 : 1)
+        tok_in_z
+            ? (c_nwarps * ggml_cuda_get_physical_warp_size())
+            : ((type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS) ? ggml_cuda_get_physical_warp_size()
+                                                                  : get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size()),
+        tok_in_z
+            ? (32 / c_nwarps)
+            : ((type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS) ? 32 : 1))
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
         ggml_cuda_float_type_t<type_dst> * dst_ptr,
@@ -1131,13 +1136,15 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     const uint32_t token_idx   = tok_in_z ? blockIdx.z : threadIdx.y;
-    const int      row0        = c_rows_per_block*blockIdx.x;
+    const int      row0        = tok_in_z
+        ? ((c_nwarps * c_rows_per_block) * (int) blockIdx.x + (int) threadIdx.y * c_rows_per_block)
+        : (c_rows_per_block * (int) blockIdx.x);
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
 
-    if (token_idx >= ncols_dst) {
+    if (token_idx >= ncols_dst || (tok_in_z && c_nwarps > 1 && uint32_t(row0) >= nrows_x)) {
         return;
     }
 
@@ -1145,7 +1152,7 @@ static __global__ void mul_mat_vec_q_moe(
     const int32_t id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
     if (id < 0) {
         // a negative id skips the expert, its rows of the result are zero
-        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+        if (threadIdx.x < c_rows_per_block && ((c_nwarps == 1 && c_rows_per_block == 1) || uint32_t(row0 + threadIdx.x) < nrows_x)) {
             dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = ggml_cuda_cast<dst_t>(0.0f);
         }
         return;
@@ -1189,7 +1196,7 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     // Write results
-    if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+    if (threadIdx.x < c_rows_per_block && ((c_nwarps == 1 && c_rows_per_block == 1) || uint32_t(row0 + threadIdx.x) < nrows_x)) {
         float result = tmp[threadIdx.x];
         if constexpr (has_fusion) {
             const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
@@ -1278,7 +1285,7 @@ static void mul_mat_vec_q_switch_fusion(
 
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 
-    if constexpr (c_ncols_dst >= 5) {
+    if constexpr (c_ncols_dst >= 2) {
         // Rows per block > 1 allocates a cross-warp reduction buffer of
         // [nwarps-1][ncols_dst][rows_per_cuda_block][warp_size] floats, which at 7 columns and
         // 4 rows is 3.5 KB. The driver picks a 16.38 KB carveout by default, capping residency
@@ -1313,21 +1320,25 @@ static void mul_mat_vec_q_moe_launch(
         const char * e = getenv("GGML_CUDA_MOE_RPB");
         return e ? atoi(e) : 2;
     }();
+    static const int nwarps_moe = [] {
+        const char * e = getenv("GGML_CUDA_MOE_NWARPS");
+        return e ? atoi(e) : 0;
+    }();
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
 
-    // Tokens go on blockIdx.z, so a block is always one warp. That decouples the launch
-    // geometry from __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*warp_size),
-    // which used to make any batch above the per-type table an illegal launch. Verified
-    // bitwise identical to the previous layout at batch 4, where both were legal.
+    // Tokens go on blockIdx.z; when nwarps_moe > 1, threadIdx.y selects distinct rows per warp
+    // within the same (token, expert) so multiple warps share the y activation cache and overcome
+    // Volta's 32-blocks/SM occupancy cap.
     const uint32_t nchannels_z = nchannels_dst + (fusion.shared_up != nullptr);
 
-    const auto launch = [&](auto rpb_tag) {
+    const auto launch = [&](auto rpb_tag, auto nw_tag) {
         constexpr int c_rpb = decltype(rpb_tag)::value;
-        const int64_t nblocks_rows = (nrows_x + c_rpb - 1) / c_rpb;
+        constexpr int c_nw  = decltype(nw_tag)::value;
+        const int64_t nblocks_rows = (nrows_x + c_rpb * c_nw - 1) / (c_rpb * c_nw);
         const dim3 block_nums(nblocks_rows, nchannels_z, ncols_dst);
-        const dim3 block_dims(warp_size, 1);
+        const dim3 block_dims(warp_size, c_nw);
         const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
         const auto launch_kernel = [&](auto kernel, auto * dst_d) {
@@ -1341,16 +1352,16 @@ static void mul_mat_vec_q_moe_launch(
         switch (type_dst) {
             case GGML_TYPE_F32:
                 if (has_fusion) {
-                    launch_kernel(mul_mat_vec_q_moe<type, c_rpb, true,  GGML_TYPE_F32, true>, (float *) dst);
+                    launch_kernel(mul_mat_vec_q_moe<type, c_rpb, true,  GGML_TYPE_F32, true, c_nw>, (float *) dst);
                 } else {
-                    launch_kernel(mul_mat_vec_q_moe<type, c_rpb, false, GGML_TYPE_F32, true>, (float *) dst);
+                    launch_kernel(mul_mat_vec_q_moe<type, c_rpb, false, GGML_TYPE_F32, true, c_nw>, (float *) dst);
                 }
                 break;
             case GGML_TYPE_BF16:
                 if (has_fusion) {
-                    launch_kernel(mul_mat_vec_q_moe<type, c_rpb, true,  GGML_TYPE_BF16, true>, (nv_bfloat16 *) dst);
+                    launch_kernel(mul_mat_vec_q_moe<type, c_rpb, true,  GGML_TYPE_BF16, true, c_nw>, (nv_bfloat16 *) dst);
                 } else {
-                    launch_kernel(mul_mat_vec_q_moe<type, c_rpb, false, GGML_TYPE_BF16, true>, (nv_bfloat16 *) dst);
+                    launch_kernel(mul_mat_vec_q_moe<type, c_rpb, false, GGML_TYPE_BF16, true, c_nw>, (nv_bfloat16 *) dst);
                 }
                 break;
             default:
@@ -1358,11 +1369,14 @@ static void mul_mat_vec_q_moe_launch(
         }
     };
 
-    switch (rows_per_block) {
-        case 1: launch(std::integral_constant<int, 1>{}); break;
-        case 4: launch(std::integral_constant<int, 4>{}); break;
-        case 8: launch(std::integral_constant<int, 8>{}); break;
-        default: launch(std::integral_constant<int, 2>{}); break;
+    const int effective_nw = nwarps_moe > 0 ? nwarps_moe : ((ncols_dst >= 5 && type != GGML_TYPE_Q4_K) ? 4 : 2);
+    const auto dispatch_rpb = [&](auto nw_tag) {
+        launch(std::integral_constant<int, 1>{}, nw_tag);
+    };
+
+    switch (effective_nw) {
+        case 4: dispatch_rpb(std::integral_constant<int, 4>{}); break;
+        default: dispatch_rpb(std::integral_constant<int, 2>{}); break;
     }
 }
 

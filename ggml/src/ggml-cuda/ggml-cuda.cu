@@ -2382,6 +2382,12 @@ static ggml_type ggml_cuda_cublas_compute_type(const int cc, const int device, c
         if (ggml_cuda_info().devices[device].prefer_fp32_acc) {
             compute_type = GGML_TYPE_BF16;
         }
+    } else if (((compute_type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) ||
+                compute_type == GGML_TYPE_BF16) &&
+               (prec == GGML_PREC_UNDEFINED || prec >= GGML_PREC_F16) && fast_fp16_hardware_available(cc) &&
+               dst->type == GGML_TYPE_F32 &&
+               src1->ne[1] >= 64 && src0->ne[0] >= 512 && src0->ne[1] >= 128 && src0->ne[2] == 1 && src1->ne[2] == 1) {
+        compute_type = GGML_TYPE_F16;
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
         compute_type = GGML_TYPE_F32;
     } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
