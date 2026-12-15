@@ -964,7 +964,17 @@ class llm_graph_result;
 struct llama_vocab_subset {
     std::map<const ggml_tensor *, ggml_tensor *> heads; // head -> copy of its listed rows, in the type of the head
 
-    ggml_tensor * ids = nullptr; // I32 listed and end-of-generation ids, sorted
+    ggml_tensor * ids = nullptr; // I32 listed and end-of-generation ids, plus optional dynamic tail
+
+    size_t n_static = 0;
+    size_t n_tail   = 0;
+
+    std::vector<int32_t> current_ids; // size n_static + n_tail
+    std::vector<int32_t> tok_to_slot; // size n_vocab, -1 if absent
+    std::vector<int32_t> tail_prev;   // size n_tail, doubly-linked LRU (-1 at head)
+    std::vector<int32_t> tail_next;   // size n_tail, doubly-linked LRU (-1 at back)
+    int32_t tail_head = -1;
+    int32_t tail_back = -1;
 };
 
 struct llm_graph_params {

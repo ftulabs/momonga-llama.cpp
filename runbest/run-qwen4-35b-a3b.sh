@@ -18,13 +18,13 @@
 # Key Features & Optimizations:
 #   - Auto CPU-mmap lazy-loading for per_layer_token_embd.weight on iGPU (--load-mode none)
 #   - DFlash2 block-diffusion speculative decoding (DFLASH2=1 default when draft model exists):
-#     hc_mixed target tap, 64k trimmed draft vocab, auto n_ubatch=256 cap, --backend-sampling
+#     hc_mixed tap, 64k+1024 dynamic draft vocab, fused dflash2_conv, SWA inject skip, --backend-sampling
 #   - --cache-ram 0 disables multi-request RAM checkpoint accumulation (~29 GiB UMA safety)
 #   - QSA sparse FlashAttention + BF16/F32 prefill Tensor Core routing + Volta F32 MMVF M<=4
-#   - Dense MMVQ i-outer/j-inner & Turing M=2..4 Q8_0 nwarps=2,rpb=4 + MoE c_nwarps +
+#   - Dense MMVQ i-outer/j-inner & Turing M=2..4 Q8_0 nwarps=2,Q4_K nwarps=1,rpb=4 + MoE c_nwarps +
 #     ctx_dft scheduler separation + compact vsub top_k in DFlash2
-#   - Throughput (DFlash2, T=0.25, all 3 attachments): 39.87 tok/s math/code (40.14 T=0),
-#     35.36 tok/s 8k code (34.62 T=0), 26.50 tok/s ServerBench t1, prefill 371.6-383.4 tok/s
+#   - Throughput (DFlash2, T=0.25, all 3 attachments): 40.65 tok/s math/code (41.11 T=0),
+#     35.93 tok/s 8k code (34.90 T=0), 28.21 tok/s ServerBench t1, prefill 366.8-387.9 tok/s
 #   - Throughput (Plain, DFLASH2=0): 21.73 tok/s (T=0) / 21.25 tok/s (T=0.25),
 #     374.2-391.5 tok/s prefill (2.4k -> 13.7k tokens)
 #

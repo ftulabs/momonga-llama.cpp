@@ -82,6 +82,8 @@ struct llama_context {
 
     enum llama_pooling_type pooling_type() const;
 
+    void vsub_touch(const llama_token * tokens, size_t n_tokens);
+
     const llama_outputs * get_outputs();
 
     float * get_logits();

@@ -38,6 +38,115 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
         (const float *) x->data, (const float *) y->data, (float *) dst->data, a, n);
 }
 
+static __device__ __forceinline__ float dflash2_base_to_f32(float x) {
+    return x;
+}
+
+static __device__ __forceinline__ float dflash2_base_to_f32(half x) {
+    return __half2float(x);
+}
+
+template <typename base_t>
+static __global__ void dflash2_conv_f32(
+        const float  * __restrict__ hidden,
+        const float  * __restrict__ dynamic,
+        const base_t * __restrict__ base_side,
+        float        * __restrict__ dst,
+        const int64_t hidden_size,
+        const int64_t n_tokens,
+        const int64_t block_size,
+        const int64_t kernel_size,
+        const int64_t group_size,
+        const int64_t n_groups,
+        const int64_t n_taps,
+        const int64_t side,
+        const int64_t h_stride_tok,
+        const int64_t dyn_stride_tok,
+        const int64_t dst_stride_tok) {
+    const int64_t d = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= hidden_size) {
+        return;
+    }
+
+    const int64_t g = d / group_size;
+    for (int64_t tok = (int64_t) blockIdx.y; tok < n_tokens; tok += gridDim.y) {
+        const int64_t pos = tok % block_size;
+        const float * dyn_tok = dynamic + tok * dyn_stride_tok + (side * kernel_size) * n_groups + g;
+
+        float acc = 0.0f;
+        for (int64_t tap = 0; tap < n_taps; ++tap) {
+            if (pos >= tap) {
+                const float b = dflash2_base_to_f32(base_side[tap * hidden_size + d]);
+                const float c = dyn_tok[tap * n_groups];
+                const float h = hidden[(tok - tap) * h_stride_tok + d];
+                acc += (b + c) * h;
+            }
+        }
+        dst[tok * dst_stride_tok + d] = acc;
+    }
+}
+
+static bool ggml_cuda_internal_dflash2_conv_supported(const ggml_tensor * op) {
+    const ggml_tensor * hidden  = op->src[0];
+    const ggml_tensor * dynamic = op->src[1];
+    const ggml_tensor * base    = op->src[2];
+    if (hidden == nullptr || dynamic == nullptr || base == nullptr) {
+        return false;
+    }
+    if (hidden->type != GGML_TYPE_F32 || dynamic->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (base->type != GGML_TYPE_F32 && base->type != GGML_TYPE_F16) {
+        return false;
+    }
+    return hidden->nb[0] == sizeof(float) && dynamic->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
+           base->nb[0] == ggml_type_size(base->type);
+}
+
+static void ggml_cuda_internal_dflash2_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    int32_t params[4];
+    memcpy(params, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(params));
+    const int64_t n_blocks    = params[0];
+    const int64_t kernel_size = params[1];
+    const int64_t group_size  = params[2];
+    const int64_t side        = params[3];
+
+    const int64_t hidden_size = hidden->ne[0];
+    const int64_t n_tokens    = hidden->ne[1];
+    const int64_t block_size  = n_tokens / n_blocks;
+    const int64_t n_groups    = hidden_size / group_size;
+    const int64_t n_taps      = kernel_size < block_size ? kernel_size : block_size;
+
+    const int64_t h_stride_tok   = (int64_t) (hidden->nb[1] / sizeof(float));
+    const int64_t dyn_stride_tok = (int64_t) (dynamic->nb[1] / sizeof(float));
+    const int64_t dst_stride_tok = (int64_t) (dst->nb[1] / sizeof(float));
+
+    const dim3 block_dims(256, 1, 1);
+    const dim3 grid_dims(
+            (unsigned int) ((hidden_size + 255) / 256),
+            (unsigned int) (n_tokens < 65535 ? n_tokens : 65535),
+            1);
+
+    const char * base_ptr = (const char *) base->data + (size_t) side * base->nb[2];
+    if (base->type == GGML_TYPE_F32) {
+        dflash2_conv_f32<float><<<grid_dims, block_dims, 0, ctx.stream()>>>(
+                (const float *) hidden->data, (const float *) dynamic->data, (const float *) base_ptr,
+                (float *) dst->data,
+                hidden_size, n_tokens, block_size, kernel_size, group_size, n_groups, n_taps, side,
+                h_stride_tok, dyn_stride_tok, dst_stride_tok);
+    } else {
+        dflash2_conv_f32<half><<<grid_dims, block_dims, 0, ctx.stream()>>>(
+                (const float *) hidden->data, (const float *) dynamic->data, (const half *) base_ptr,
+                (float *) dst->data,
+                hidden_size, n_tokens, block_size, kernel_size, group_size, n_groups, n_taps, side,
+                h_stride_tok, dyn_stride_tok, dst_stride_tok);
+    }
+}
+
 // the MoE expert cache: the experts of a group of layers share its slots, with one LRU list per frequency class
 // its state is in tensors that the ops update in place:
 //   map      I32 [n_expert, n_layer]: slot of each expert, -1 if not cached
@@ -662,6 +771,7 @@ struct ggml_cuda_internal_op {
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
+    { "ggml_internal_dflash2_conv", ggml_cuda_internal_dflash2_conv_supported, ggml_cuda_internal_dflash2_conv },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },

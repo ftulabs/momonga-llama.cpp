@@ -12452,14 +12452,72 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static void ggml_compute_forward_internal_dflash2_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(base->type == GGML_TYPE_F32 || base->type == GGML_TYPE_F16);
+
+    const int64_t n_blocks    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t kernel_size = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t group_size  = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
+    const int64_t side        = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 3);
+
+    const int64_t hidden_size = hidden->ne[0];
+    const int64_t n_tokens    = hidden->ne[1];
+    const int64_t block_size  = n_tokens / n_blocks;
+    const int64_t n_groups    = hidden_size / group_size;
+    const int64_t n_taps      = kernel_size < block_size ? kernel_size : block_size;
+
+    const float * hidden_d  = (const float *) hidden->data;
+    const float * dynamic_d = (const float *) dynamic->data;
+    float       * dst_d     = (float *) dst->data;
+
+    const size_t h_stride_tok   = hidden->nb[1] / sizeof(float);
+    const size_t dyn_stride_tok = dynamic->nb[1] / sizeof(float);
+    const size_t dst_stride_tok = dst->nb[1] / sizeof(float);
+    const char * base_ptr       = (const char *) base->data + (size_t) side * base->nb[2];
+
+    const int64_t tok0 = n_tokens * params->ith / params->nth;
+    const int64_t tok1 = n_tokens * (params->ith + 1) / params->nth;
+
+    for (int64_t tok = tok0; tok < tok1; ++tok) {
+        const int64_t pos = tok % block_size;
+        const float * dyn_tok = dynamic_d + (size_t) tok * dyn_stride_tok + (size_t) (side * kernel_size) * n_groups;
+        float       * dst_tok = dst_d + (size_t) tok * dst_stride_tok;
+
+        for (int64_t d = 0; d < hidden_size; ++d) {
+            const int64_t g = d / group_size;
+            float acc = 0.0f;
+            for (int64_t tap = 0; tap < n_taps; ++tap) {
+                if (pos >= tap) {
+                    const int64_t b_idx = tap * hidden_size + d;
+                    const float b = base->type == GGML_TYPE_F32
+                            ? ((const float *) base_ptr)[b_idx]
+                            : GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) base_ptr)[b_idx]);
+                    const float c = dyn_tok[tap * n_groups + g];
+                    const float h = hidden_d[(size_t) (tok - tap) * h_stride_tok + d];
+                    acc += (b + c) * h;
+                }
+            }
+            dst_tok[d] = acc;
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
-    { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
-    { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_saxpy",        ggml_compute_forward_internal_saxpy        },
+    { "ggml_internal_dflash2_conv", ggml_compute_forward_internal_dflash2_conv },
+    { "ggml_internal_top_k_rows",   ggml_compute_forward_top_k_rows            },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

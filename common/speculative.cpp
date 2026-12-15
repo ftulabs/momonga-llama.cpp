@@ -211,6 +211,8 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    virtual void set_prompt_rem(llama_seq_id /*seq_id*/, int32_t /*n_rem_tokens*/) {}
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -1033,6 +1035,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
     int32_t swa_bound = 0;
 
+    // per-seq remaining non-null prompt tokens after the current batch (cleared after process())
+    std::vector<int32_t> seq_rem_tokens;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1103,12 +1108,12 @@ protected:
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
         {
-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
             if (is_swa_bounded) {
-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
             }
         }
+        seq_rem_tokens.assign(n_seq, 0);
 
         const int32_t n_draft_max = opt.n_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
@@ -1211,8 +1216,15 @@ public:
         }
     }
 
+    void set_prompt_rem(llama_seq_id seq_id, int32_t n_rem_tokens) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) seq_rem_tokens.size()) {
+            seq_rem_tokens[seq_id] = std::max<int32_t>(0, n_rem_tokens);
+        }
+    }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
+            seq_rem_tokens.assign(n_seq, 0);
             return true;
         }
 
@@ -1262,13 +1274,14 @@ public:
 
             int32_t start_offset = 0;
             if (swa_bound > 0) {
-                const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                const int32_t rem = (seq_id >= 0 && seq_id < (llama_seq_id) seq_rem_tokens.size()) ? seq_rem_tokens[seq_id] : 0;
+                const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0] + rem;
                 start_offset = n_rows;
                 while (start_offset > 0 &&
                         (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
                     --start_offset;
                 }
-                if (start_offset > 0) {
+                if (start_offset < n_rows) {
                     const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
                     const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
                     if (p_last >= 0 && p_first != p_last + 1) {
@@ -1329,6 +1342,8 @@ public:
                 store_context_features(seq_id, n_chunk);
             }
         }
+
+        seq_rem_tokens.assign(n_seq, 0);
 
         return true;
     }
@@ -1706,6 +1721,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
         }
+        llama_vocab_subset_touch(this->params.ctx_dft, prompt.data(), prompt.size());
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
@@ -1724,6 +1740,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
+            }
+
+            if (dp.id_last != LLAMA_TOKEN_NULL) {
+                llama_vocab_subset_touch(ctx_dft, &dp.id_last, 1);
             }
 
             common_sampler_reset(smpls[seq_id].get());
@@ -3732,6 +3752,16 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+void common_speculative_set_prompt_rem(common_speculative * spec, llama_seq_id seq_id, int32_t n_rem_tokens) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->set_prompt_rem(seq_id, n_rem_tokens);
+    }
 }
 
 bool common_speculative_tokengate_prefill(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt,

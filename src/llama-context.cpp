@@ -3950,6 +3950,15 @@ void llama_context::vsub_init(const llama_token * list, size_t n_list) {
         return;
     }
 
+    int64_t n_tail_req = 1024;
+    if (const char * env_tail = std::getenv("DFLASH2_VSUB_TAIL")) {
+        if (*env_tail) {
+            n_tail_req = std::max<int64_t>(0, std::atoll(env_tail));
+        }
+    }
+    const size_t n_static = ids.size();
+    const size_t n_tail   = (size_t) std::min<int64_t>(n_tail_req, std::max<int64_t>(0, n_vocab - (int64_t) n_static - 1));
+
     // the model's head, the MTP heads, and the target's head for drafters without one
     std::vector<ggml_tensor *> cands = { model.output };
     for (const auto & layer : model.layers) {
@@ -3960,6 +3969,30 @@ void llama_context::vsub_init(const llama_token * list, size_t n_list) {
     }
 
     vsub = std::make_unique<llama_vocab_subset>();
+    vsub->n_static = n_static;
+    vsub->n_tail   = n_tail;
+    vsub->tok_to_slot.assign((size_t) n_vocab, -1);
+    for (size_t i = 0; i < n_static; ++i) {
+        vsub->tok_to_slot[(size_t) ids[i]] = (int32_t) i;
+    }
+    if (n_tail > 0) {
+        ids.reserve(n_static + n_tail);
+        for (int64_t id = 0; id < n_vocab && ids.size() < n_static + n_tail; ++id) {
+            if (vsub->tok_to_slot[(size_t) id] < 0) {
+                vsub->tok_to_slot[(size_t) id] = (int32_t) ids.size();
+                ids.push_back((int32_t) id);
+            }
+        }
+        vsub->tail_prev.resize(n_tail);
+        vsub->tail_next.resize(n_tail);
+        for (size_t u = 0; u < n_tail; ++u) {
+            vsub->tail_prev[u] = u > 0 ? (int32_t) (u - 1) : -1;
+            vsub->tail_next[u] = (u + 1 < n_tail) ? (int32_t) (u + 1) : -1;
+        }
+        vsub->tail_head = 0;
+        vsub->tail_back = (int32_t) (n_tail - 1);
+    }
+    vsub->current_ids = ids;
 
     for (ggml_tensor * w : cands) {
         if (w == nullptr || vsub->heads.count(w) || ggml_n_dims(w) != 2 || w->ne[1] != n_vocab || !ggml_is_contiguous(w) || w->buffer == nullptr) {
@@ -4024,8 +4057,95 @@ void llama_context::vsub_init(const llama_token * list, size_t n_list) {
         return;
     }
 
-    LLAMA_LOG_INFO("%s: vocab_subset: %zu of %" PRId64 " ids (the list plus the end-of-generation ids), %zu LM head(s), %.2f s\n",
-            __func__, ids.size(), n_vocab, vsub->heads.size(), (ggml_time_us() - t_start_us)/1e6);
+    LLAMA_LOG_INFO("%s: vocab_subset: %zu static + %zu dynamic tail = %zu of %" PRId64 " ids, %zu LM head(s), %.2f s\n",
+            __func__, vsub->n_static, vsub->n_tail, vsub->current_ids.size(), n_vocab, vsub->heads.size(), (ggml_time_us() - t_start_us)/1e6);
+}
+
+void llama_context::vsub_touch(const llama_token * tokens, size_t n_tokens) {
+    if (!vsub || vsub->n_tail == 0 || tokens == nullptr || n_tokens == 0) {
+        return;
+    }
+
+    const int64_t n_vocab = model.vocab.n_tokens();
+    const size_t  n_base  = vsub->n_static;
+    const size_t  n_tail  = vsub->n_tail;
+
+    auto move_to_front = [&](int32_t u) {
+        if (u == vsub->tail_head) {
+            return;
+        }
+        const int32_t p = vsub->tail_prev[(size_t) u];
+        const int32_t n = vsub->tail_next[(size_t) u];
+        if (p >= 0) {
+            vsub->tail_next[(size_t) p] = n;
+        }
+        if (n >= 0) {
+            vsub->tail_prev[(size_t) n] = p;
+        }
+        if (u == vsub->tail_back) {
+            vsub->tail_back = p;
+        }
+        vsub->tail_prev[(size_t) u] = -1;
+        vsub->tail_next[(size_t) u] = vsub->tail_head;
+        if (vsub->tail_head >= 0) {
+            vsub->tail_prev[(size_t) vsub->tail_head] = u;
+        }
+        vsub->tail_head = u;
+        if (vsub->tail_back < 0) {
+            vsub->tail_back = u;
+        }
+    };
+
+    std::vector<uint8_t> dirty;
+    for (size_t i = 0; i < n_tokens; ++i) {
+        const llama_token tok = tokens[i];
+        if (tok < 0 || tok >= n_vocab) {
+            continue;
+        }
+        const int32_t slot = vsub->tok_to_slot[(size_t) tok];
+        if (slot >= 0) {
+            if ((size_t) slot >= n_base) {
+                move_to_front(slot - (int32_t) n_base);
+            }
+            continue;
+        }
+
+        if (dirty.empty()) {
+            dirty.assign(n_tail, 0);
+        }
+        const int32_t u    = vsub->tail_back;
+        const size_t  phys = n_base + (size_t) u;
+        const int32_t old  = vsub->current_ids[phys];
+        if (old >= 0 && old < n_vocab) {
+            vsub->tok_to_slot[(size_t) old] = -1;
+        }
+        vsub->current_ids[phys]         = tok;
+        vsub->tok_to_slot[(size_t) tok] = (int32_t) phys;
+        dirty[(size_t) u]               = 1;
+        move_to_front(u);
+    }
+
+    if (dirty.empty()) {
+        return;
+    }
+
+    std::vector<uint8_t> row_buf;
+    for (size_t u = 0; u < n_tail; ++u) {
+        if (!dirty[u]) {
+            continue;
+        }
+        const size_t  phys = n_base + u;
+        const int32_t tok  = vsub->current_ids[phys];
+        ggml_backend_tensor_set(vsub->ids, &tok, phys * sizeof(int32_t), sizeof(int32_t));
+        for (const auto & kv : vsub->heads) {
+            const ggml_tensor * w        = kv.first;
+            ggml_tensor       * rows     = kv.second;
+            const size_t        row_size = w->nb[1];
+            row_buf.resize(row_size);
+            ggml_backend_tensor_get(w, row_buf.data(), (size_t) tok * row_size, row_size);
+            ggml_backend_tensor_set(rows, row_buf.data(), phys * row_size, row_size);
+        }
+    }
 }
 
 ggml_status llama_context::graph_compute(
@@ -5560,6 +5680,12 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
+}
+
+void llama_vocab_subset_touch(llama_context * ctx, const llama_token * tokens, size_t n_tokens) {
+    if (ctx != nullptr) {
+        ctx->vsub_touch(tokens, n_tokens);
+    }
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {

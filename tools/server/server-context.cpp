@@ -5217,6 +5217,51 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
+            if (!prompt_cache) {
+                for (const auto & slot : slots) {
+                if (slot.state != SLOT_STATE_PROCESSING_PROMPT || !slot.task || !slot.can_speculate()) {
+                    continue;
+                }
+                const int32_t cur_tok = slot.prompt.n_tokens();
+                int32_t end_tok = slot.task->n_tokens();
+                if (cur_tok >= end_tok) {
+                    continue;
+                }
+                // Checkpoints created later during prefill snapshot ctx_dft, so keep the SWA window before the next checkpoint
+                const bool may_checkpoint = slot.task->params.cache_prompt && params_base.n_ctx_checkpoints > 0 &&
+                        slot.task->type == SERVER_TASK_TYPE_COMPLETION && (
+                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                            n_swa > 0);
+                if (may_checkpoint) {
+                    const int32_t n_ub = llama_n_ubatch(ctx_tgt);
+                    for (int offset : { 4 + n_ub, 4 }) {
+                        const int32_t ck = slot.task->n_tokens() - std::min<int32_t>(llama_n_batch(ctx_tgt), offset);
+                        if (ck > cur_tok && ck < end_tok) {
+                            end_tok = ck;
+                        }
+                    }
+                    const auto & spans = slot.task->params.message_spans;
+                    const int32_t last_u = spans.last_user_message_pos();
+                    if (last_u > cur_tok && last_u < end_tok) {
+                        end_tok = last_u;
+                    }
+                    for (int32_t k = cur_tok + 1; k < end_tok; ++k) {
+                        if (spans.is_user_start(k)) {
+                            end_tok = k;
+                            break;
+                        }
+                    }
+                }
+                int32_t n_rem = 0;
+                for (int32_t k = cur_tok; k < end_tok; ++k) {
+                    if (slot.task->tokens[k] != LLAMA_TOKEN_NULL) {
+                        ++n_rem;
+                    }
+                }
+                common_speculative_set_prompt_rem(spec.get(), slot.id, n_rem);
+                }
+            }
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);

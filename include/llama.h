@@ -600,6 +600,9 @@ extern "C" {
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 
+    // Update dynamic tail slots in the context's reduced draft vocabulary, if enabled
+    LLAMA_API void llama_vocab_subset_touch(struct llama_context * ctx, const llama_token * tokens, size_t n_tokens);
+
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
