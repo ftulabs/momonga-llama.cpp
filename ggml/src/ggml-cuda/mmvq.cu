@@ -633,7 +633,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
             case 2:
             case 3:
             case 4:
-                return 4;
+                return type == GGML_TYPE_Q8_0 ? 2 : 4;
             case 5:
             case 6:
             case 7:

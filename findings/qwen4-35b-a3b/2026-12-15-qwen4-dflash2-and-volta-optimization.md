@@ -10,7 +10,7 @@ Follow-up campaign on **Qwen4-35B-A3B (`qwen4exp`)** in `momonga-llama.cpp` on J
 - Draft model: `/mnt/ssd/models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (230 MiB; `/mnt/ssd/models/dflash2-Qwen4-35B-A3B-Q8_0.gguf` deleted as unused after parity/speed A/B)
 - Trimmed draft vocab: `/mnt/ssd/models/draft-vocab-qwen4-64k.json` (65,536 IDs of 248,320, built via `bench/build-draft-vocab.py`)
 
-Target objectives: push `temp = 0.25` decode toward `35+ tok/s`, hold or raise `temp = 0.25` prefill/TTFT (`374.2 - 391.5 tok/s` plain), diagnose remaining bottlenecks, and document how `1CatAI/1Cat-vLLM` implements DFlash/DFlash2 and SM70 Qwen4 optimizations.
+Target objectives: reach **`>= 35 tok/s`** at `temp = 0.25` while holding or raising `temp = 0.25` prefill/TTFT (`374.2 - 391.5 tok/s` plain), diagnose remaining bottlenecks, and document how `1CatAI/1Cat-vLLM` implements DFlash/DFlash2 and SM70 Qwen4 optimizations.
 
 ---
 
@@ -22,18 +22,18 @@ All numbers below are from clean `MAXN` runs after stopping `llama-server`, `lla
 
 | Workload (`NPRED=400`, 5 reps `T=0.25` / 3 reps `T=0.0`) | Plain (`T=0.25`) | Initial DFlash2 (`v2`, `n=3`, `T=0.25`) | Final DFlash2 (`T=0.25`) | Final DFlash2 (`T=0.0` greedy) | Acceptance (`T=0.25` / `T=0.0`) |
 |---|---:|---:|---:|---:|---|
-| `math_chat` (coding + math) | 21.48 tok/s | 32.01 tok/s | **37.56 tok/s** (`[36.50..38.20]`) | **38.66 tok/s** (`[37.82..38.77]`) | `0.8593` (`mean_len=3.54`) / `0.9065` |
-| `c8k_raw` (`prompt-8k.txt`, ~8.6k code/text) | 20.57 tok/s | 27.57 tok/s | **33.15 tok/s** (`[32.68..34.18]`, pre-`mmvf` `34.45` @ `0.841` acc) | **33.30 tok/s** (`[32.99..33.61]`) | `0.7772` (`mean_len=3.31`) / `0.7865` |
-| `sb_t1` (`serverbench` session 1 turn 1, 1467 tok) | 20.88 tok/s | 23.55 tok/s | **25.71 tok/s** (`[24.25..27.90]`) | - | `0.5138` (`mean_len=2.53`) |
-| `prose_chat` (Linux VM/TLB explanation) | 21.32 tok/s | 21.28 tok/s | **22.27 tok/s** (`[20.76..23.67]`) | **22.68 tok/s** (`[22.23..22.70]`) | `0.3852` (`mean_len=2.14`) / `0.3799` |
-| `p2_raw` (`prompt2.txt`, raw prose) | 21.37 tok/s | 17.75 tok/s | **19.02 tok/s** (`[18.28..19.48]`) | - | `0.2857` (`mean_len=1.85`) |
+| `math_chat` (coding + math) | 21.48 tok/s | 32.01 tok/s | **39.87 tok/s** (`[38.58..40.62]`) | **40.14 tok/s** (`[39.05..40.20]`) | `0.8675` (`mean_len=3.57`) / `0.8649` |
+| `c8k_raw` (`prompt-8k.txt`, ~8.6k code/text) | 20.57 tok/s | 27.57 tok/s | **35.36 tok/s** (`[33.31..35.78]`) | **34.62 tok/s** (`[34.37..34.64]`) | `0.7887` (`mean_len=3.33`) / `0.7568` |
+| `sb_t1` (`serverbench` session 1 turn 1, 1467 tok) | 20.88 tok/s | 23.55 tok/s | **26.50 tok/s** (`[25.53..27.71]`) | - | `0.4948` (`mean_len=2.47`) |
+| `prose_chat` (Linux VM/TLB explanation) | 21.32 tok/s | 21.28 tok/s | **23.84 tok/s** (`[23.38..26.50]`) | **28.54 tok/s** (`[28.38..28.65]`) | `0.3902` (`mean_len=2.16`) / `0.5215` |
+| `p2_raw` (`prompt2.txt`, raw prose) | 21.37 tok/s | 17.75 tok/s | **21.80 tok/s** (`[19.27..25.33]`) | - | `0.3300` (`mean_len=1.98`) |
 
 - **Prefill (`cache_prompt=false`, `n_predict=1`, 3 reps):**
-  - `sb_t1` (`1,467` tokens): **`375.81 tok/s`** (`3,903.5 ms` median; up from `330.59 tok/s` initial DFlash2 and faster than `360.01 tok/s` plain; `--spec-draft-n-ubatch 512` ABBA pooled `376.66` vs `375.02` at `256`).
-  - `c8k_raw` (`8,593` tokens): **`382.47 tok/s`** (`22,467.1 ms` median, peak `385.66 tok/s`, vs `365.10 tok/s` initial DFlash2 and `391.52 tok/s` plain).
-- **Perplexity Parity (`llama-perplexity`, `prompt-32k.txt`, `-c 256 -b 256 -ub 256 -ctk q8_0 -ctv q8_0 --chunks 8 -fa on --lora ...`):** `PPL = 2.1679 +/- 0.13497` (finite parity verified; `-b >= 1024` in `llama-perplexity` overflows unified RAM on the `1-2 GB` logits-all buffer).
-- **Live Multimodal Vision (`mmproj-Qwen4-35B-A3B-F16.gguf` + 64x64 solid-red PNG, `T=0.25`):** Returned `"Red"` coherently at `26.90 tok/s` decode (`30 / 54` draft tokens accepted).
-- **ServerBench Replay (`bench/serverbench_eval.py --power`, `T=0.25`):** `58.86 s` replay duration, `14,129` gross tokens (`240.05 gross tok/s`), `38.67 W` mean power, `2,239.22 J` consumed (`6.31 gross tok/J`), `p90 TTFT = 23.027 s`, `p90 TPOT = 104.3 ms` (0 qualified tokens against Cyber-Tiel TokenGate `6.0 s / 45 ms` SLA because Qwen4 lacks TokenGate token pruning on `8.6k` prompts and burst speculative steps emit `1..4` tokens per `~97 ms` step).
+  - `sb_t1` (`1,467` tokens): **`371.56 tok/s`** (`3,948.2 ms` median `[336.21..377.90]`; pre-`nw2` `375.81 tok/s`, `--spec-draft-n-ubatch 512` ABBA pooled `376.66` vs `375.02` at `256`).
+  - `c8k_raw` (`8,593` tokens): **`383.37 tok/s`** (`22,414.3 ms` median `[368.03..383.39]`, peak prior `385.66 tok/s`, vs `365.10 tok/s` initial DFlash2 and `391.52 tok/s` plain).
+- **Perplexity Parity (`llama-perplexity`, `prompt-32k.txt`, `-c 256 -b 256 -ub 256 -ctk q8_0 -ctv q8_0 --chunks 8 -fa on --load-mode none --lora ...`):** `PPL = 2.1679 +/- 0.13497` (exact match before and after all final edits; `-b >= 1024` in `llama-perplexity` overflows unified RAM on the `1-2 GB` logits-all buffer).
+- **Live Multimodal Vision (`mmproj-Qwen4-35B-A3B-F16.gguf` + 64x64 solid-red PNG, `T=0.25`):** Returned `"Red"` coherently at **`32.51 tok/s`** decode (`32 / 48` draft tokens accepted).
+- **ServerBench Replay (`bench/serverbench_eval.py --power`, `T=0.25`):** `57.36 s` replay duration, `14,129` gross tokens (**`246.34 gross tok/s`**), `39.25 W` mean power, `2,208.32 J` consumed (`6.40 gross tok/J`), `p90 TTFT = 23.149 s`, `p90 TPOT = 97.0 ms` (0 qualified tokens against Cyber-Tiel TokenGate `6.0 s / 45 ms` SLA because Qwen4 lacks TokenGate token pruning on `8.6k` prompts, burst speculative steps emit `1..4` tokens per `~94 ms` step, and Session 3 turn 1 missed `json.loads`).
 
 ---
 
@@ -67,6 +67,18 @@ Fixed `2 * is_hi` -> `4 * is_hi` at line 337; `OPBENCH_FILL=1 OPBENCH_SUM=1` con
 - **ABBA A/B of `--backend-sampling` (fixed `seed=1234`, `T=0.25`, `NPRED=400`):** Exact acceptance preserved (`c8k_raw 0.7031`, `math_chat 0.8462`) with full CUDA graph reuse (`reallocs = 0/0`). Pooled `step_ms` improved `101.75 -> 99.79 ms` (`30.64 -> 31.24 tok/s`, `-1.9%`) on `c8k_raw` and `97.52 -> 95.91 ms` (`36.32 -> 36.93 tok/s`) on `math_chat` against a `0.33%` A/A floor, skipping the `3.97 MB` (`4 * 248320 * 4`) raw logits D2H copy per step (`needs_raw_logits` returns `false`; GPU executes `+top-k -> +top-p -> +min-p -> +temp-ext -> +dist`).
 - **`--cache-ram 0` OOM Fix:** With all 3 attachments + DFlash2 + `-c 16384 -ctk f16 -ctv f16 -ub 2048`, resident memory is `~23.0 GiB` model/KV/compute + `~6.3 GiB` runtime/host (`1,621 MiB` free). Default `--cache-ram 8192` saved sequential prompt checkpoints until `anon-rss` hit `28.8 GB` and triggered the Linux OOM killer (`dmesg` verified twice at 08:16 and 08:21). Passing `--cache-ram 0` disables cross-request RAM checkpoints while retaining in-slot LCP prefix reuse.
 
+### 3.8 `ggml/src/ggml-cuda/mmvq.cu` (`Q8_0` `nwarps=2, rpb=4` at `M=2..4`)
+Updated `calc_nwarps` (`line 636`) in `MMVQ_PARAMETERS_TURING` so `GGML_TYPE_Q8_0` uses `nwarps = 2` (with `rpb = 4`) for `ncols_dst = 2..4` instead of `4`. Cutting `tmp_shared` (`6 KB -> 2 KB`), halving barrier syncs, and doubling independent 2-warp blocks per SM (`4` K-iterations vs `2`) at identical `80` registers (`37.50%` theoretical warps) raised `opbench` `Q8_0` throughput across every `Qwen4` dense projection shape:
+- `Q8_0 [2048x248320]`: `tok=4` `6.210 -> 5.412 ms` (`99.8 GB/s`, **`-12.9%`**; `ncu` `6.08 -> 5.39-5.42 ms`), `tok=2` `5.303 ms` (`101.9 GB/s`), `tok=3` `5.339 ms` (`101.2 GB/s`).
+- `Q8_0 [2048x12288] tok=4`: `0.356 -> 0.336 ms` (`79.5 GB/s`, `-5.6%`); `Q8_0 [2048x8192] tok=4`: `0.268 -> 0.261 ms` (`68.2 GB/s`, `-2.6%`).
+- E2E fixed `seed=1234`: `math_chat` `95.91 -> 92.21 ms/step` (`36.93 -> 38.71 tok/s`), `c8k_raw` `99.79 -> 96.15 ms/step` (`31.24 -> 32.85 tok/s`); unseeded `c8k_raw` `33.15 -> 34.14 tok/s`, `math_chat` `37.56 -> 39.32 tok/s`.
+
+### 3.9 `ctx_dft` Graph/Scheduler Separation (`llama-context.*`) & Compact `vsub` `top_k` (`dflash2.cpp`)
+`perf` and `--cuda-graph-trace=node` `nsys` (`task-2995`, `task-3027`) exposed `ggml_backend_sched_split_graph` (`3.77%` CPU), `ggml_gallocr_reserve_n_impl` (`3.03%`), and `1.5 + 2.7 + 2.3 ms` inter-stage CPU gaps between `Verify -> Inject -> Draft`: `gf_res_key` (`llama-context.cpp:3719`) hashed `Inject(4)` (`embd_row`, `n_outputs=0`) and `Draft(4)` (`token`, `n_outputs=0`) to the same key, overwriting each other's graph and scheduler every full-accept round even under `LLAMA_SCHED_PER_SIZE=1`. Meanwhile `dflash2` scattered `[65536, 4]` into `[248320, 4]` (`-INFINITY`) before `ggml_top_k`.
+- Added `is_embd` bit (`embd || embd_row || embd_state`) to `gf_res_key` and auto-enabled `sched_per_size` for small `ctx_other` draft contexts (`hparams.n_layer() <= 12`).
+- Added `compact_vsub` path in `build_lora_mm` (`llama-graph.cpp`), `build_logits` (`dflash.cpp`), and `build_dflash2_selector` (`dflash2.cpp`): when `--spec-draft-vocab` is active (`n_outputs == 0`, `!model.d2t`), runs `ggml_top_k` and unary gather on compact `[65536, 4]` logits directly (skipping `[248320, 4]` `ggml_fill` + `ggml_set_rows` and cutting `ggml_top_k` 3.8x) and remaps only the selected `top_k * n_tokens` indices via `vsub->ids`.
+- E2E fixed `seed=1234` vs prior `nwarps=2`: exact acceptance preserved (`math_chat 0.8593`, `c8k_raw 0.7222`), `math_chat` dropped `92.21 -> 88.77 ms/step` (`38.71 -> 40.20 tok/s`, **cumulative `-7.14 ms/step`** vs `95.91 ms`) and `c8k_raw` dropped `96.15 -> 94.01 ms/step` (`32.85 -> 33.60 tok/s`, **cumulative `-5.78 ms/step`** vs `99.79 ms`), pushing 5-rep unseeded `c8k_raw` `T=0.25` to **`35.36 tok/s`** and `math_chat` to **`39.87 tok/s`**.
+
 ---
 
 ## 4. Rejected / Closed Experiments (Do Not Re-Test)
@@ -80,6 +92,7 @@ Fixed `2 * is_hi` -> `4 * is_hi` at line 337; `OPBENCH_FILL=1 OPBENCH_SUM=1` con
 7. **`GGML_CUDA_MOE_NWARPS=4` at `M=4`:** ABBA E2E check was flat inside noise (`c8k_raw 100.97 vs 100.89 ms/step`, `math_chat 96.00 vs 95.68 ms`). Auto `ncols_dst >= 5 && type != Q4_K` kept.
 8. **`LLAMA_SCHED_PER_SIZE=1` for DFlash2:** ABBA E2E check ran `-1.3 ms/step` slower (`101.90-102.06 vs 100.67-100.99 ms/step`) while adding small-scheduler reallocs (`4-5`). Default `0` kept.
 9. **`--spec-draft-n-ubatch 1024`:** `8k` prefill dropped (`355.14 vs 371.86 tok/s`) from larger draft compute buffers competing with Target `-ub 2048`. `--spec-draft-n-ubatch 512` gave `+0.4%` at 1.4k (`376.66 vs 375.02`) and tied at 8.6k (`382.31 vs 382.48`).
+10. **`MMVQ` `Q8_0 M=2..4` `min8` (`calc_min_blocks_per_sm = 8`) & explicit `y`-preload (`mmvq.cu`):** Although a synthetic micro-probe predicted gains from capping registers at `64` and preloading `y`, real `mmvq.cu` `opbench` + `ncu` showed `min8 + preload` regressed `[2048x248320]` `6.07 -> 7.15 ms` (`64` regs), `min8` alone regressed `6.07 -> 7.53 ms` (starving register latency hiding across the 4 rows), and `min1 + preload` regressed `6.210 -> 6.617 ms` (`89` regs, `31.25%` occ) because `nvcc` already CSEs `y` at `80` regs. Closed by `nwarps=2` (`5.412 ms`).
 
 ---
 
@@ -102,14 +115,14 @@ Analysis of `1CatAI/1Cat-vLLM` (`main` as of 2026-12-14) highlights how a V100 (
 
 ## 6. Remaining Bottlenecks and Hardware Limits
 
-From the `nsys` trace (`task-2568`, `--backend-sampling` active) on `c8k_raw` decode (`Verify M=4`):
+From the steady-state `nsys` traces (`task-2568`, `task-2982`, and `--cuda-graph-trace=node` `task-2995`) on `c8k_raw` decode (`Verify M=4`):
 
-1. **Memory-Bandwidth Wall on Target `Verify M=4` (`90.2 ms` traced / `~80.6 ms` wall GPU):**
-   - **Dense `Q8_0` MMVQ:** **`36.14 ms/pass` (`40%` of Verify GPU)**: `attn_qkv_gate` `[2048x12288]` (`9.50 ms`), `hc_up`/`attn_q` `[256x8192]`/`[2048x8192]` (`9.95 ms`), `output.weight` `lm_head` `[2048x248320]` (`6.18 ms` at `83.4-88.6 GB/s` vs `103-105 GB/s` at `M=1`), `attn_out`/`ssm_out`/`shexp` (`5.39 + 2.05 ms`), `hc_down_inject` (`2.79 ms`).
-   - **MoE `Q4_K`/`Q5_K`/`Q6_K` MMVQ:** **`32.33 ms/pass` (`36%` of Verify GPU)**: `ffn_gate/up_exps` (`17.81 ms`, `74.9x`), `ffn_down_exps` (`14.52 ms`, `37.5x`). Each token routes to its own 8 of 256 experts (`~32` distinct `(expert, token)` vectors at `M=4`, reading `41-52 GB/s`).
-   - Together, **MMVQ alone consumes `76%` (`68.47 ms`) of Verify GPU time**. Remaining Verify GPU work is QSA sparse attention + indexer (`~5.52 ms`), GDN (`3.84 ms`), norms/quantize/SiLU/topk (`~9.5 ms`), `dsv4-hc` (`0.89 ms`), and F32 router (moved to `MMVF` via `mmvf.cu:1138`).
-2. **Inter-Stage CPU & Graph Launch Overhead (`~10-12 ms/step` remaining):**
-   - Inter-burst timing (`task-2568`): `Verify_end -> Inject_start = 2.39 ms`, `Inject GPU = 0.47 ms`, `Inject_end -> Draft_start = 5.00 ms`, `Draft GPU = 7.41 ms` (`5.9-6.0 ms` un-instrumented), `Draft_end -> Verify_start = 4.26 ms`; plus `12,576` non-graph `cudaLaunchKernel` calls (`~349`/step) and `28` CUDA graph capture/destroy cycles across 36 steps because `ctx_dft` injects context features and drafts in two separate `llama_process` calls per step rather than a fused target-buffer context-store + query pipeline (as in `1Cat-vLLM`'s `DFlash2Speculator`).
-3. **Why `50 tok/s` (`M=4` -> `< 66 ms/step` even at `3.3` accepted tokens) and `1000 tok/s` Prefill Exceed Xavier Hardware Limits for `Q4_K_M`:**
-   - **Decode:** Xavier's LPDDR4x sequential GPU read ceiling is **`109.7 - 112 GB/s`**. Reading `3.18 GB` of active `Q4_K_M`/`Q8_0` weights per pass physically floors a 1-pass forward at `~34.6 tok/s`, and `M=4` MoE verification reads scattered expert slices (`42-52 GB/s`) plus `2.07 GB` of `Q8_0` dense/head weights (`67-89 GB/s`). Reaching `>= 35 tok/s` on mixed code already achieves `95-99 ms/step` (`37.5-38.7 tok/s` on math/code, peak `34.65` on `8k` raw); hitting `50 tok/s` across general text would require shrinking `Q8_0` dense/head weights (which are 55% of decode bytes) or fused GPU suffix-lookup extension (`q8 -> q16` to raise `mean_len` above `3.3-3.6` -> `~4.5+`) alongside fused zero-rebuild `ctx_dft` CUDA graphs.
+1. **Memory-Bandwidth Wall on Target `Verify M=4` (`~85.6-86.4 ms` GPU burst in `task-2995`):**
+   - **Dense `Q8_0` MMVQ:** Reduced from `36.14 ms/pass` (`40%`) to **`31.82 ms/pass`** via `nwarps=2` (`lm_head` `[2048x248320]` now runs at `99.8 GB/s` / `5.412 ms` vs `102.3 GB/s` / `5.282 ms` at `tok=1`).
+   - **MoE `Q4_K`/`Q5_K`/`Q6_K` MMVQ:** **`~24.2-32.3 ms/pass` (`32-36%` of Verify GPU)**: each token routes to its own 8 of 256 experts (`~32` distinct `(expert, token)` vectors at `M=4`, `~2.94 GB/pass` active minus L2 reuse, already near DRAM saturation).
+   - Together, **MMVQ alone consumes `~74%` of Verify GPU time**. Remaining Verify GPU work is `mul_mat_vec_f` (`2.98 ms/pass`), `gated_delta_net_cuda` (`2.83 ms/pass`), `flash_attn_tile` (`1.83 ms/pass`), `quantize_q8_1` (`1.60 ms/pass`), `top_k_rows_kernel` (`1.08 ms/pass`) + `lightning_indexer` (`0.65 ms/pass`), `k_get_rows_float` (`1.12 ms/pass`), and `dsv4-hc` (`0.88 ms/pass`).
+2. **Inter-Stage Host & Draft `Q4_K` Headroom (`~6.8 ms` Draft GPU + residual host gap):**
+   - Before Fix 3.9, `task-2995` recorded `gap1=1.5 ms + Inject(0.46 ms) + gap2=2.7 ms + Draft(7.16 ms) + gap3=2.3 ms` alongside `87 ms` Verify; separating `ctx_dft` `Inject` vs `Draft` schedulers and compact `vsub` `top_k` cut `~2.14-3.44 ms/step`, while `Draft`'s 5 `Q4_K` layers (`[2048x6144]` at `177 us` / `128` regs / `25%` occ) account for the remaining `~2-3 ms` draft MMVQ time.
+3. **Why `50 tok/s` (`< 66 ms/step` at `3.3` accepted tokens) and `1000 tok/s` Prefill Exceed Xavier Hardware Limits for `Q4_K_M`:**
+   - **Decode:** Xavier's LPDDR4x sequential GPU read ceiling is **`109.7 - 112 GB/s`**. Reading `3.18 GB` of active `Q4_K_M`/`Q8_0` weights per pass physically floors a 1-pass forward at `~34.6 tok/s`, and `M=4` MoE verification reads scattered expert slices plus `2.07 GB` of `Q8_0` dense/head weights (now near peak `99.8-101.9 GB/s` on `lm_head`). Having cleared **`35.36 tok/s`** on `c8k_raw` (`39.87 tok/s` `math_chat`, `88.8-94.0 ms/step`), reaching `50 tok/s` across general text would require shrinking `Q8_0` dense/head weights (55% of decode bytes) or GPU-side suffix-lookup extension (`q8 -> q16` as in `1Cat-vLLM` to lift `mean_len` from `3.3-3.6` toward `4.5+`).
    - **Prefill (`1000 tok/s` target vs `382-391 tok/s` measured):** During `8,593`-token prefill (`25.35 s` traced = `16.21 s` active GPU kernels = `530 tok/s` kernel ceiling), MoE FP16 WMMA (`4.87 s`), `cutlass` F16 TC GEMMs (`3.04 s`), Q6_K `mul_mat_q` (`1.43 s`), FlashAttention (`1.39 s`), and `gdn_single_volta` (`0.94 s`) already saturate Tensor Cores/LSU paths for `8,593` dense-prefix tokens, plus ~`1.0-1.6 s` DFlash2 context K/V projection (`34` chunks) and cold lazy `14.08 GB` PLE table paging. Without trained TokenGate sparsity (unavailable without an external GPU rig like `ml`, which is strictly off-limits), `~382-391 tok/s` is within 27% of the raw `530 tok/s` pure-GPU prefill throughput on Xavier.

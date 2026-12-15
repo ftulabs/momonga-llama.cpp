@@ -375,15 +375,15 @@ Or directly via `llama-server`:
 
 ---
 
-# Known good: Qwen4-35B-A3B Hybrid GDN+QSA+DFlash2+Vision+LoRA (37.56 tok/s math / 33.15 tok/s 8k code T=0.25, 375.8-391.5 tok/s prefill)
+# Known good: Qwen4-35B-A3B Hybrid GDN+QSA+DFlash2+Vision+LoRA (39.87 tok/s math / 35.36 tok/s 8k code T=0.25, 371.6-391.5 tok/s prefill)
 
 **Status:** 2026-12-15, on `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf` (`qwen4exp`, 38.54 GB with 14.08 GB lazy-mmapped `per_layer_token_embd.weight` `Q5_0`, plus `Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf` and `mmproj-Qwen4-35B-A3B-F16.gguf`) with DFlash2 drafter `/mnt/ssd/models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (`230 MiB`) and `/mnt/ssd/models/draft-vocab-qwen4-64k.json`.
 - **Launch script:** `runbest/run-qwen4-35b-a3b.sh` (port `8088`, `DFLASH2=1` default when draft model is present; `DFLASH2=0` for plain profile, `MTP=1` for legacy MTP coding profile). Note `--cache-ram 0` is required on 30 GiB UMA Xavier to prevent cross-request checkpoint RAM OOM when all 3 attachments + DFlash2 are loaded.
 - **Verified DFlash2 Default (`--spec-type draft-dflash2 -md Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf --spec-draft-n-max 3 --spec-draft-n-min 0 --spec-draft-p-min 0.0 --spec-draft-vocab /mnt/ssd/models/draft-vocab-qwen4-64k.json --backend-sampling --cache-ram 0 -c 16384 -ub 2048 -b 2048 -t 4 -tb 4 --poll 50 --parallel 1 -ctk f16 -ctv f16`):**
-  - **Decode (`NPRED=400`, 5 reps `T=0.25` / 3 reps `T=0.0`):** `math_chat` **37.56 tok/s** (`acc 0.8593`, `38.66 tok/s` @ `T=0`), `c8k_raw` (`prompt-8k.txt`) **33.15 tok/s** (`acc 0.7772`, `33.30 tok/s` @ `T=0`), `sb_t1` **25.71 tok/s** (`acc 0.5138`), `prose_chat` **22.27 tok/s** (`acc 0.3852`), `p2_raw` **19.02 tok/s** (`acc 0.2857`); **0 / 0 graph reallocs**.
-  - **Prefill (`cache_prompt=false`, `n_predict=1`):** `sb_t1` (`1,467` tok) = **375.81 tok/s** (`3,903.5 ms`), `c8k_raw` (`8,593` tok) = **382.47 tok/s** (`22,467.1 ms`, peak `385.66`).
-  - **Perplexity & ServerBench:** `llama-perplexity` (`prompt-32k.txt`, `-c 256 -b 256 -ub 256 --chunks 8 -fa on`, LoRA active): **PPL = 2.1679 +/- 0.13497**; ServerBench (`T=0.25`): `240.05 gross tok/s`, `38.67 W` mean power (`6.31 gross tok/J`).
-  - **Multimodal Vision:** Live `/v1/chat/completions` verified (`T=0.25`, `mmproj-Qwen4-35B-A3B-F16.gguf` + 64x64 red PNG -> `"Red"`, `26.90 tok/s`, `30/54` accepted).
+  - **Decode (`NPRED=400`, 5 reps `T=0.25` / 3 reps `T=0.0`):** `math_chat` **39.87 tok/s** (`acc 0.8675`, `40.14 tok/s` @ `T=0`), `c8k_raw` (`prompt-8k.txt`) **35.36 tok/s** (`acc 0.7887`, `34.62 tok/s` @ `T=0`), `sb_t1` **26.50 tok/s** (`acc 0.4948`), `prose_chat` **23.84 tok/s** (`acc 0.3902`, `28.54` @ `T=0`), `p2_raw` **21.80 tok/s** (`acc 0.3300`); **0 / 0 graph reallocs**.
+  - **Prefill (`cache_prompt=false`, `n_predict=1`):** `sb_t1` (`1,467` tok) = **371.56 tok/s** (`3,948.2 ms`), `c8k_raw` (`8,593` tok) = **383.37 tok/s** (`22,414.3 ms`).
+  - **Perplexity & ServerBench:** `llama-perplexity` (`prompt-32k.txt`, `-c 256 -b 256 -ub 256 --chunks 8 -fa on`, LoRA active): **PPL = 2.1679 +/- 0.13497**; ServerBench (`T=0.25`): `246.34 gross tok/s`, `39.25 W` mean power (`6.40 gross tok/J`).
+  - **Multimodal Vision:** Live `/v1/chat/completions` verified (`T=0.25`, `mmproj-Qwen4-35B-A3B-F16.gguf` + 64x64 red PNG -> `"Red"`, **`32.51 tok/s`**, `32/48` accepted).
 - **Verified Plain Profile (`DFLASH2=0`, `--spec-type none -c 16384 -ub 2048 -b 2048 -t 4 -tb 4 --poll 50 -ctk f16 -ctv f16`):**
   - **Decode (`NPRED=400`, 5 reps):** **21.73 tok/s** (`T=0`) / **21.25 tok/s** (`T=0.25`), 12.9k context **20.43 tok/s**; **Prefill (`cache_prompt=false`):** `590` tok = **285.7 tok/s**, `2,385` tok = **374.2 tok/s**, `9,563` tok = **391.5 tok/s** (with `BF16`/`F32` prefill TC routing), `13,739` tok = **389.7 tok/s**.
 - **Reports:** [findings/qwen4-35b-a3b/2026-12-14-qwen4-35b-a3b-optimization.md](findings/qwen4-35b-a3b/2026-12-14-qwen4-35b-a3b-optimization.md) and [findings/qwen4-35b-a3b/2026-12-15-qwen4-dflash2-and-volta-optimization.md](findings/qwen4-35b-a3b/2026-12-15-qwen4-dflash2-and-volta-optimization.md)

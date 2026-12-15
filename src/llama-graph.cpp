@@ -1997,7 +1997,8 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
 
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
-          ggml_tensor * cur) const {
+          ggml_tensor * cur,
+          bool          compact_vsub) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // reduced draft LM head: multiply by the copy of the listed rows, then scatter into -inf logits (no LoRA)
@@ -2017,6 +2018,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     prec_policy.apply(res, w);
 
     if (rows != nullptr) {
+        if (compact_vsub) {
+            return res;
+        }
         const int64_t n_vocab   = w->ne[1];
         const int64_t n_ids     = rows->ne[1];
         const int64_t n_outputs = res->ne[1];

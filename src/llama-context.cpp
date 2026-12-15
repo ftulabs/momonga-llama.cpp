@@ -444,7 +444,7 @@ llama_context::llama_context(
 
     {
         const char * env = getenv("LLAMA_SCHED_PER_SIZE"); // wip [TAG_SCHED_PER_SIZE]
-        sched_per_size = env && atoi(env) != 0;
+        sched_per_size = env ? (atoi(env) != 0) : (cparams.ctx_other != nullptr && hparams.n_layer() <= 12);
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -2498,13 +2498,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev(ubatch.n_tokens);
+    const bool is_embd = ubatch.embd != nullptr || ubatch.embd_row != nullptr || ubatch.embd_state != nullptr;
+
+    auto * res = get_gf_res_prev(ubatch.n_tokens, is_embd);
     auto * gf  = res->get_gf();
 
     // [TAG_SCHED_PER_SIZE] a batch of up to 8 tokens uses the scheduler of its arena
     sched_small_entry * ss = nullptr;
     if (sched_per_size && ubatch.n_tokens <= 8) {
-        const uint32_t key = gf_res_key(ubatch.n_tokens);
+        const uint32_t key = gf_res_key(ubatch.n_tokens, is_embd);
         for (auto & e : sched_small) {
             if (e.key == key) {
                 ss = &e;
@@ -3716,9 +3718,10 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
-uint32_t llama_context::gf_res_key(uint32_t n_tokens) const {
-    // batches of up to 8 tokens (decode, speculative verify) are keyed by their size too
-    return (n_outputs > 0 ? 1u : 0u) | ((n_tokens <= 8 ? n_tokens : 0u) << 1);
+uint32_t llama_context::gf_res_key(uint32_t n_tokens, bool is_embd) const {
+    // batches of up to 8 tokens (decode, speculative verify) are keyed by their size too;
+    // keep embd-input batches (e.g. DFlash inject) distinct from token-input batches (draft)
+    return (n_outputs > 0 ? 1u : 0u) | (is_embd ? 2u : 0u) | ((n_tokens <= 8 ? n_tokens : 0u) << 2);
 }
 
 void llama_context::gf_res_invalidate() {
@@ -3728,8 +3731,8 @@ void llama_context::gf_res_invalidate() {
     }
 }
 
-llm_graph_result * llama_context::get_gf_res_prev(uint32_t n_tokens) {
-    const uint32_t key = gf_res_key(n_tokens);
+llm_graph_result * llama_context::get_gf_res_prev(uint32_t n_tokens, bool is_embd) {
+    const uint32_t key = gf_res_key(n_tokens, is_embd);
     for (auto & [k, res] : gf_res_prev) {
         if (k == key) {
             return res.get();

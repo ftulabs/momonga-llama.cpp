@@ -319,7 +319,7 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
-    llm_graph_result * get_gf_res_prev(uint32_t n_tokens = 0);
+    llm_graph_result * get_gf_res_prev(uint32_t n_tokens = 0, bool is_embd = false);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -544,7 +544,7 @@ private:
 
     ggml_backend_sched_t sched_res() const { return sched_active ? sched_active : sched.get(); }
 
-    uint32_t gf_res_key(uint32_t n_tokens) const;
+    uint32_t gf_res_key(uint32_t n_tokens, bool is_embd = false) const;
 
     // forget which graphs are allocated, after the graph results were reset
     void gf_res_invalidate();

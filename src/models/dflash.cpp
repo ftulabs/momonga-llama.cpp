@@ -625,12 +625,13 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     return cur;
 }
 
-ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur, bool compact_vsub) {
     auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    const bool is_compact_vsub = compact_vsub && vsub != nullptr && !model.d2t && vsub->heads.count(output) && ggml_n_dims(cur) <= 2 && cur->ne[1] > 0;
+    cur = build_lora_mm(output, cur, is_compact_vsub);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
-    if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+    if (!model.d2t && !is_compact_vsub && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
         cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
     }
 
@@ -663,7 +664,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         cur = ggml_reshape_2d(ctx0, cur, n_vocab, n_outputs);
     }
     cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    res->t_logits = is_compact_vsub ? nullptr : cur;
 
     return cur;
 }

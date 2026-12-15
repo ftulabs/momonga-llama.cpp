@@ -21,9 +21,10 @@
 #     hc_mixed target tap, 64k trimmed draft vocab, auto n_ubatch=256 cap, --backend-sampling
 #   - --cache-ram 0 disables multi-request RAM checkpoint accumulation (~29 GiB UMA safety)
 #   - QSA sparse FlashAttention + BF16/F32 prefill Tensor Core routing + Volta F32 MMVF M<=4
-#   - Dense MMVQ i-outer/j-inner & Turing rpb=4/nwarps=4 (M=2..4) + parameterized MoE nwarps
-#   - Throughput (DFlash2, T=0.25, all 3 attachments): 37.56 tok/s math/code (38.66 T=0),
-#     33.15 tok/s 8k code (33.30 T=0), 25.71 tok/s ServerBench t1, prefill 375.8-382.5 tok/s
+#   - Dense MMVQ i-outer/j-inner & Turing M=2..4 Q8_0 nwarps=2,rpb=4 + MoE c_nwarps +
+#     ctx_dft scheduler separation + compact vsub top_k in DFlash2
+#   - Throughput (DFlash2, T=0.25, all 3 attachments): 39.87 tok/s math/code (40.14 T=0),
+#     35.36 tok/s 8k code (34.62 T=0), 26.50 tok/s ServerBench t1, prefill 371.6-383.4 tok/s
 #   - Throughput (Plain, DFLASH2=0): 21.73 tok/s (T=0) / 21.25 tok/s (T=0.25),
 #     374.2-391.5 tok/s prefill (2.4k -> 13.7k tokens)
 #
