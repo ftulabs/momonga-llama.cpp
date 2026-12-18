@@ -7,9 +7,9 @@
 # Hardware: Jetson AGX Xavier (sm_72 Volta, 30 GB unified LPDDR4x memory)
 # Architecture: qwen4exp (30 GDN + 10 QSA sparse attention + 1 NextN MTP blk.40,
 #               256 experts / 8 active, 248,320 vocab, 14.08 GB lazy PLE table)
-# Model:  /mnt/ssd/models/recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf
+# Model:  /mnt/ssd/models/AtomicChat-Qwen4-35B-A3B-Uncensored/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf
 # Draft:  /mnt/ssd/models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf (DFLASH2=1 default)
-# LoRA:   /mnt/ssd/models/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf
+# LoRA:   /mnt/ssd/models/AtomicChat-Qwen4-35B-A3B-Uncensored/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf
 # MMProj: /mnt/ssd/models/mmproj-Qwen4-35B-A3B-F16.gguf
 # Vocab:  /mnt/ssd/models/draft-vocab-qwen4-64k.json
 # Default Port: 8088
@@ -81,14 +81,14 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
-MODEL=${MODEL:-"/mnt/ssd/models/recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf"}
+MODEL=${MODEL:-"/mnt/ssd/models/AtomicChat-Qwen4-35B-A3B-Uncensored/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf"}
 if [ ! -f "$MODEL" ]; then
   echo "[run-qwen4-35b-a3b.sh] Error: Model file not found: $MODEL" >&2
   exit 1
 fi
 
 LORA_ARG=()
-LORA=${LORA:-"/mnt/ssd/models/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf"}
+LORA=${LORA:-"/mnt/ssd/models/AtomicChat-Qwen4-35B-A3B-Uncensored/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf"}
 if [ "$LORA" != "none" ] && [ -n "$LORA" ] && [ -f "$LORA" ]; then
   LORA_ARG=(--lora "$LORA")
 fi
