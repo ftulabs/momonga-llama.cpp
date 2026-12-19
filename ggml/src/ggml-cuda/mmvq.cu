@@ -633,7 +633,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
             case 2:
             case 3:
             case 4:
-                if (type == GGML_TYPE_Q4_K) {
+                if (type == GGML_TYPE_Q4_K || (halve_iters && type == GGML_TYPE_Q8_0)) {
                     return 1;
                 }
                 return type == GGML_TYPE_Q8_0 ? 2 : 4;
@@ -1452,7 +1452,13 @@ static void mul_mat_vec_q_moe_launch(
         }
     }
     if (effective_nw <= 0) {
-        effective_nw = (ncols_dst >= 5 && type != GGML_TYPE_Q4_K) ? 4 : 2;
+        if constexpr (type == GGML_TYPE_Q4_K) {
+            // Q4_K rpw=2, nw=2 with min_blocks_per_sm=24 caps at 40 regs and spills 32B/thread;
+            // nw=4 (min_blocks_per_sm=8, 64 regs, STACK=0) saves ~3.0 ms/step on Qwen4-35B-A3B.
+            effective_nw = (effective_rpw == 2) ? 4 : 2;
+        } else {
+            effective_nw = (ncols_dst >= 5) ? 4 : 2;
+        }
     }
 
     const auto dispatch_rpw = [&](auto nw_tag) {
@@ -1653,6 +1659,17 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } break;
         case 2: {
             constexpr int c_ncols_dst = 2;
+            static const int q8_k256_halve = [] { const char * e = getenv("GGML_CUDA_Q8_K256_HALVE"); return e ? atoi(e) : 1; }();
+            if constexpr (type == GGML_TYPE_Q8_0) {
+                if (is_volta && q8_k256_halve && blocks_per_row_x <= blocks_per_iter_1warp) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, true);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, true>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         dims.first, dims.second, 0, ids_stride, stream);
+                    break;
+                }
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -1661,6 +1678,17 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } break;
         case 3: {
             constexpr int c_ncols_dst = 3;
+            static const int q8_k256_halve = [] { const char * e = getenv("GGML_CUDA_Q8_K256_HALVE"); return e ? atoi(e) : 1; }();
+            if constexpr (type == GGML_TYPE_Q8_0) {
+                if (is_volta && q8_k256_halve && blocks_per_row_x <= blocks_per_iter_1warp) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, true);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, true>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         dims.first, dims.second, 0, ids_stride, stream);
+                    break;
+                }
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -1669,6 +1697,17 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } break;
         case 4: {
             constexpr int c_ncols_dst = 4;
+            static const int q8_k256_halve = [] { const char * e = getenv("GGML_CUDA_Q8_K256_HALVE"); return e ? atoi(e) : 1; }();
+            if constexpr (type == GGML_TYPE_Q8_0) {
+                if (is_volta && q8_k256_halve && blocks_per_row_x <= blocks_per_iter_1warp) {
+                    std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, true);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, true>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         dims.first, dims.second, 0, ids_stride, stream);
+                    break;
+                }
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
