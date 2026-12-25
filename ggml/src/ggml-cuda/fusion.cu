@@ -7,6 +7,7 @@
 #include "inkling2.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
+#include "mmid-volta.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
@@ -22,14 +23,6 @@
 #include <cstring>
 #include <initializer_list>
 #include <unordered_map>
-
-// Defined in mmvq-moe-grouped.cuh (included by mmid.cu) to avoid rebuilding ggml-cuda.cu.
-bool ggml_cuda_should_use_moe_grouped_glu(
-        const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu);
-void ggml_cuda_mul_mat_vec_q_moe_grouped_glu(
-        ggml_backend_cuda_context & ctx,
-        const ggml_tensor * w_gate, const ggml_tensor * w_up,
-        const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu);
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
@@ -1107,9 +1100,12 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
 
         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
-            // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            // mmvq quantizes src1 and volta wmma converts src1 to f16 in pool before writing, so dst may overlap src1
             const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) &&
-                (ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up) || ggml_cuda_should_use_moe_grouped_glu(ffn_up, ffn_gate, glu));
+                (ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up) ||
+                 ggml_cuda_should_use_moe_grouped_glu(ffn_up, ffn_gate, glu) ||
+                 ggml_cuda_should_fuse_volta_wmma_moe_glu(ffn_up, ffn_gate, glu, cc));
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
         }
@@ -3087,6 +3083,13 @@ int ggml_cuda_try_fuse(
                 break;
             }
 
+            if (op == GGML_OP_MUL_MAT_ID && ggml_cuda_should_fuse_volta_wmma_moe_glu(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+                ggml_cuda_mul_mat_id_volta_wmma_glu(*cuda_ctx, gate->src[0], src0, src1, ids, glu);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
@@ -3393,7 +3396,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * gate = glu->src[0];
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+            if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) ||
+                       (gate->op == GGML_OP_MUL_MAT_ID && up->op == GGML_OP_MUL_MAT_ID &&
+                        ggml_cuda_should_fuse_volta_wmma_moe_glu(up, gate, glu, ggml_cuda_info().devices[cuda_ctx->device].cc)))) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;
