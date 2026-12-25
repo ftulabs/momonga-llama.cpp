@@ -535,17 +535,20 @@ void launch_mul_mat_vec_f_cuda(
         const char * e = getenv("GGML_CUDA_MMVF_BF16_BS");
         return e ? atoi(e) : 0;
     }();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const bool is_volta = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING;
+    const int max_override_ncols = is_volta ? 6 : 4;
     int override_bs = env_bs;
     if constexpr (std::is_same_v<T, float>) {
         if (env_f32_bs > 0) {
             override_bs = env_f32_bs;
-        } else if (override_bs == 0 && ncols_dst <= 4 && warp_size == 32 && block_size_best > 64) {
+        } else if (override_bs == 0 && ncols_dst <= max_override_ncols && warp_size == 32 && block_size_best > 64) {
             override_bs = 64;
         }
     } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
         if (env_bf16_bs > 0) {
             override_bs = env_bf16_bs;
-        } else if (override_bs == 0 && ncols_dst <= 4 && warp_size == 32) {
+        } else if (override_bs == 0 && ncols_dst <= max_override_ncols && warp_size == 32) {
             override_bs = 32;
         }
     }
