@@ -2256,13 +2256,18 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     (const float *) beta,  (float       *)  dst_ptr, ldc));
     } else if (ne12 == 1 && ne13 == 1) {
         cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
-        if (cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING &&
+        static const bool volta_algos = [] {
+            const char * e = getenv("GGML_CUDA_VOLTA_CUBLAS_ALGOS");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (volta_algos && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING &&
                 cu_data_type_a == CUDA_R_16F && cu_data_type_b == CUDA_R_16F &&
                 ne10 >= 3 * ne01 && ne10 >= 6144 && ne11 >= 64 &&
                 (ne01 % 4) == 0 && (ne10 % 8) == 0 && (s01 % 8) == 0 && (s11 % 8) == 0 && (ldc % 4) == 0) {
             if (ne10 >= 4 * ne01 || ne11 <= 512) {
-                algo = ne11 >= 256 ? CUBLAS_GEMM_ALGO4_TENSOR_OP :
-                       ne11 >= 128 ? CUBLAS_GEMM_ALGO6_TENSOR_OP :
+                // Measured on Xavier sm_72 (260xNx8192): ALGO4 1.550ms at N=2048, ALGO2 0.323ms at N=267 (1.50x vs ALGO4).
+                algo = ne11 >= 512 ? CUBLAS_GEMM_ALGO4_TENSOR_OP :
+                       ne11 >= 128 ? CUBLAS_GEMM_ALGO2_TENSOR_OP :
                                      CUBLAS_GEMM_ALGO5_TENSOR_OP;
             }
         }
@@ -2345,6 +2350,70 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     return scale_alpha;
+}
+
+void ggml_cuda_dsv4_hc_gemm_f16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w,
+        const half * x_f16,
+        int64_t n_tokens,
+        void * dst,
+        bool out_is_f16,
+        float alpha_val,
+        bool is_hc_up) {
+    cudaStream_t stream = ctx.stream();
+    cublasHandle_t cublas_h = ctx.cublas_handle();
+    const int64_t K = w->ne[0];
+    const int64_t M = w->ne[1];
+    const int64_t N = n_tokens;
+
+    const half * w_ptr = nullptr;
+    ggml_cuda_pool_alloc<half> w_alloc(ctx.pool());
+    if (w->type == GGML_TYPE_F16) {
+        w_ptr = (const half *) w->data;
+    } else {
+        const int64_t ne = ggml_nelements(w);
+        w_alloc.alloc(ne);
+        const auto convert_func = batched_mul_mat_traits<GGML_TYPE_F16>::convert(w->type);
+        GGML_ASSERT(convert_func != nullptr);
+        convert_func(w->data, w_alloc.get(), ne, stream);
+        w_ptr = w_alloc.get();
+    }
+
+    static const bool volta_algos = [] {
+        const char * e = getenv("GGML_CUDA_VOLTA_CUBLAS_ALGOS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+    if (volta_algos) {
+        if (is_hc_up) {
+            if ((N % 8) == 0) {
+                algo = (N >= 512) ? CUBLAS_GEMM_ALGO4_TENSOR_OP : CUBLAS_GEMM_ALGO3_TENSOR_OP;
+            }
+        } else {
+            algo = (N >= 512) ? CUBLAS_GEMM_ALGO4_TENSOR_OP :
+                   (N >= 128) ? CUBLAS_GEMM_ALGO2_TENSOR_OP :
+                                CUBLAS_GEMM_ALGO5_TENSOR_OP;
+        }
+    }
+
+    const float beta_val = 0.0f;
+    const cudaDataType_t dst_type = out_is_f16 ? CUDA_R_16F : CUDA_R_32F;
+    cublasStatus_t st = cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+            (int) M, (int) N, (int) K,
+            &alpha_val, w_ptr, CUDA_R_16F, (int) K,
+                        x_f16, CUDA_R_16F, (int) K,
+            &beta_val,  dst,   dst_type,   (int) M,
+            CUBLAS_COMPUTE_32F, algo);
+    if (st != CUBLAS_STATUS_SUCCESS && algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP) {
+        st = cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                (int) M, (int) N, (int) K,
+                &alpha_val, w_ptr, CUDA_R_16F, (int) K,
+                            x_f16, CUDA_R_16F, (int) K,
+                &beta_val,  dst,   dst_type,   (int) M,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+    CUBLAS_CHECK(st);
 }
 
 // For a matmul route that writes another type than dst: run the route on a temporary tensor of that type, then convert the result into dst.

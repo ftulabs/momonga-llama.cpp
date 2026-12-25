@@ -1466,3 +1466,112 @@ bool ggml_cuda_op_rms_norm_mul_opt(ggml_backend_cuda_context & ctx,
     }
     return true;
 }
+
+// Fused RMS_NORM -> MUL(w) -> MUL(SIGMOID(strided gate)) -> F32 dst (and optional direct F16).
+// Eliminates 2-3 full DRAM passes for qwen4exp GDN build_norm_gated (head_dim=128).
+template <bool write_f16>
+static __global__ void rms_norm_mul_sigmoid_mul_d128_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        const float * __restrict__ gate,
+        float * __restrict__ dst,
+        half * __restrict__ dst_f16,
+        int nrows, int nchannels,
+        int64_t sx1, int64_t sx2, int64_t sx3,
+        int64_t sg1, int64_t sg2, int64_t sg3,
+        float eps) {
+    const int lane = threadIdx.x; // 0..31 -> 128 floats = 32 float4
+    const int row  = blockIdx.x * blockDim.y + threadIdx.y;
+    const int ch   = blockIdx.y;
+    const int samp = blockIdx.z;
+    if (row >= nrows) {
+        return;
+    }
+
+    const int64_t x_off = (int64_t) samp * sx3 + (int64_t) ch * sx2 + (int64_t) row * sx1;
+    const int64_t g_off = (int64_t) samp * sg3 + (int64_t) ch * sg2 + (int64_t) row * sg1;
+    const float4 xv = ((const float4 *) (x + x_off))[lane];
+    const float4 wv = ((const float4 *) w)[lane];
+    const float4 gv = ((const float4 *) (gate + g_off))[lane];
+
+    float sum = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+    sum = warp_reduce_sum(sum);
+    const float scale = rsqrtf(sum * (1.0f / 128.0f) + eps);
+
+    const float4 rv = make_float4(
+        scale * xv.x * wv.x * (1.0f / (1.0f + expf(-gv.x))),
+        scale * xv.y * wv.y * (1.0f / (1.0f + expf(-gv.y))),
+        scale * xv.z * wv.z * (1.0f / (1.0f + expf(-gv.z))),
+        scale * xv.w * wv.w * (1.0f / (1.0f + expf(-gv.w))));
+
+    const int64_t dst_row = ((int64_t) samp * nchannels + ch) * nrows + row;
+    ((float4 *) (dst + dst_row * 128))[lane] = rv;
+    if constexpr (write_f16) {
+        union { half2 h[2]; uint2 u; } out;
+        out.h[0] = __floats2half2_rn(rv.x, rv.y);
+        out.h[1] = __floats2half2_rn(rv.z, rv.w);
+        ((uint2 *) (dst_f16 + dst_row * 128))[lane] = out.u;
+    }
+}
+
+bool ggml_cuda_op_rms_norm_mul_sigmoid_mul(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * rms_norm,
+        const ggml_tensor * mul_w,
+        const ggml_tensor * gate,
+        ggml_tensor * dst,
+        half * direct_f16) {
+    const ggml_tensor * x = rms_norm->src[0];
+    if (!x || !mul_w || !gate || !dst) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || mul_w->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (x->ne[0] != 128 || !ggml_are_same_shape(x, gate) || !ggml_are_same_shape(x, dst)) {
+        return false;
+    }
+    if (mul_w->ne[0] != 128 || mul_w->ne[1] != 1 || mul_w->ne[2] != 1 || mul_w->ne[3] != 1) {
+        return false;
+    }
+    if (x->nb[0] != sizeof(float) || gate->nb[0] != sizeof(float) || !ggml_is_contiguous(mul_w) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (x->ne[2] > 65535 || x->ne[3] > 65535) {
+        return false;
+    }
+    const int64_t sx1 = x->nb[1] / sizeof(float), sx2 = x->nb[2] / sizeof(float), sx3 = x->nb[3] / sizeof(float);
+    const int64_t sg1 = gate->nb[1] / sizeof(float), sg2 = gate->nb[2] / sizeof(float), sg3 = gate->nb[3] / sizeof(float);
+    if ((sx1 & 3) != 0 || (sx2 & 3) != 0 || (sx3 & 3) != 0 || (sg1 & 3) != 0 || (sg2 & 3) != 0 || (sg3 & 3) != 0) {
+        return false;
+    }
+    if ((((uintptr_t) x->data | (uintptr_t) mul_w->data | (uintptr_t) gate->data | (uintptr_t) dst->data) & 15u) != 0u) {
+        return false;
+    }
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    if (eps < 0.0f) {
+        return false;
+    }
+
+    const int nrows = (int) x->ne[1];
+    const int wp_blk = (nrows % 4 == 0) ? 4 : 1;
+    const dim3 block(32, wp_blk, 1);
+    const dim3 grid((unsigned int) ((nrows + wp_blk - 1) / wp_blk), (unsigned int) x->ne[2], (unsigned int) x->ne[3]);
+    cudaStream_t stream = ctx.stream();
+
+    if (direct_f16 != nullptr && ((uintptr_t) direct_f16 & 15u) == 0u) {
+        rms_norm_mul_sigmoid_mul_d128_f32<true><<<grid, block, 0, stream>>>(
+            (const float *) x->data, (const float *) mul_w->data, (const float *) gate->data,
+            (float *) dst->data, direct_f16, nrows, (int) x->ne[2],
+            sx1, sx2, sx3, sg1, sg2, sg3, eps);
+    } else {
+        rms_norm_mul_sigmoid_mul_d128_f32<false><<<grid, block, 0, stream>>>(
+            (const float *) x->data, (const float *) mul_w->data, (const float *) gate->data,
+            (float *) dst->data, nullptr, nrows, (int) x->ne[2],
+            sx1, sx2, sx3, sg1, sg2, sg3, eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}

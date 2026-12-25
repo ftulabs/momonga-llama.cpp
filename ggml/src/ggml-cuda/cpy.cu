@@ -191,6 +191,22 @@ static __global__ void cpy_scalar_contiguous(const char * cx, char * cdst, const
     dst[i] = ggml_cuda_cast<dst_t>(x[i]);
 }
 
+static __global__ void cpy_strided_rows_vec4_f32(
+        const float4 * __restrict__ src,
+        float4 * __restrict__ dst,
+        const int64_t row_f4,
+        const int64_t spitch_f4,
+        const int64_t nrows) {
+    const int64_t idx = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    const int64_t total = nrows * row_f4;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row = idx / row_f4;
+    const int64_t col = idx - row * row_f4;
+    dst[idx] = src[row * spitch_f4 + col];
+}
+
 template<typename src_t, typename dst_t>
 static void ggml_cpy_scalar_contiguous_cuda(
     const char * cx, char * cdst, const int64_t ne,
@@ -516,6 +532,18 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         if (can_be_transposed) {
             ggml_cpy_scalar_cuda<float, float, true>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
+        } else if (ggml_is_contiguous(src1) && nb00 == sizeof(float) && src0->ne[3] == 1 &&
+                (ne00 & 3) == 0 && (nb01 & 15) == 0 && (ne02 == 1 || nb02 == ne01 * nb01) &&
+                (((uintptr_t) src0_ddc | (uintptr_t) src1_ddc) & 15u) == 0u) {
+            const int64_t row_f4 = ne00 / 4;
+            const int64_t spitch_f4 = nb01 / 16;
+            const int64_t nrows = ne01 * ne02;
+            const int64_t total = nrows * row_f4;
+            const int bs = 256;
+            const int64_t nblocks = (total + bs - 1) / bs;
+            GGML_ASSERT(nblocks <= INT_MAX);
+            cpy_strided_rows_vec4_f32<<<(unsigned int) nblocks, bs, 0, main_stream>>>(
+                (const float4 *) src0_ddc, (float4 *) src1_ddc, row_f4, spitch_f4, nrows);
         } else {
             ggml_cpy_scalar_cuda<float, float>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);

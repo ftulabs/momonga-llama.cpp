@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "norm.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -576,4 +577,156 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
+}
+
+// Fused strided SiLU + F32->F16 for qwen4exp hc_mix lo_inject[0:n_lo, :] -> lo_f16[n_lo, nt]
+static __global__ void dsv4_hc_silu_strided_f32_to_f16_kernel(
+        const float * __restrict__ src,
+        half * __restrict__ dst,
+        int64_t n_lo4,
+        int64_t src_s1_4) {
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= n_lo4) {
+        return;
+    }
+    const int64_t it = blockIdx.y;
+    const float4 v = ((const float4 *) src)[it * src_s1_4 + i4];
+    const float s0 = v.x / (1.0f + expf(-v.x));
+    const float s1 = v.y / (1.0f + expf(-v.y));
+    const float s2 = v.z / (1.0f + expf(-v.z));
+    const float s3 = v.w / (1.0f + expf(-v.w));
+    union { half2 h[2]; uint2 u; } out;
+    out.h[0] = __floats2half2_rn(s0, s1);
+    out.h[1] = __floats2half2_rn(s2, s3);
+    ((uint2 *) dst)[it * n_lo4 + i4] = out.u;
+}
+
+// Gated hc_pre reading F16 xn and F16 gate, writing F32 mixed (and optional F16 mixed_f16).
+// 128-bit uint4 loads (8 halfs/thread) halve DRAM traffic vs F32 path (192 MB -> 80 MB/op).
+template <bool write_f16>
+static __global__ void dsv4_hc_pre_vec8_f16_to_f32(
+        const half * __restrict__ x,
+        const half * __restrict__ weights,
+        float * __restrict__ dst,
+        half * __restrict__ dst_f16,
+        int64_t n_embd8,
+        float scale) {
+    const int64_t i8 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i8 >= n_embd8) {
+        return;
+    }
+    const int64_t it = blockIdx.y;
+    const int64_t base_hc = it * (DSV4_HC * n_embd8) + i8;
+    const uint4 * x8 = (const uint4 *) x + base_hc;
+    const uint4 * w8 = (const uint4 *) weights + base_hc;
+
+    float sum[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    #pragma unroll
+    for (int ih = 0; ih < DSV4_HC; ++ih) {
+        const uint4 xv = x8[ih * n_embd8];
+        const uint4 wv = w8[ih * n_embd8];
+        const half2 * xh = reinterpret_cast<const half2 *>(&xv);
+        const half2 * wh = reinterpret_cast<const half2 *>(&wv);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 xf = __half22float2(xh[k]);
+            const float2 wf = __half22float2(wh[k]);
+            sum[k * 2 + 0] += xf.x * (1.0f / (1.0f + expf(-wf.x)));
+            sum[k * 2 + 1] += xf.y * (1.0f / (1.0f + expf(-wf.y)));
+        }
+    }
+
+    const int64_t out_off = it * (n_embd8 * 2) + i8 * 2;
+    float4 * d4 = (float4 *) dst + out_off;
+    const float4 r0 = make_float4(scale * sum[0], scale * sum[1], scale * sum[2], scale * sum[3]);
+    const float4 r1 = make_float4(scale * sum[4], scale * sum[5], scale * sum[6], scale * sum[7]);
+    d4[0] = r0;
+    d4[1] = r1;
+
+    if constexpr (write_f16) {
+        union { half2 h[4]; uint4 u; } out;
+        out.h[0] = __floats2half2_rn(r0.x, r0.y);
+        out.h[1] = __floats2half2_rn(r0.z, r0.w);
+        out.h[2] = __floats2half2_rn(r1.x, r1.y);
+        out.h[3] = __floats2half2_rn(r1.z, r1.w);
+        ((uint4 *) dst_f16)[it * n_embd8 + i8] = out.u;
+    }
+}
+
+bool ggml_cuda_op_dsv4_hc_mix_f16_pipeline(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * rms_norm,
+        ggml_tensor * norm_mul,
+        const ggml_tensor * w_down_inject,
+        ggml_tensor * scale_node,
+        const ggml_tensor * w_up,
+        ggml_tensor * mixed,
+        half * mixed_f16) {
+    const int64_t n_embd   = rms_norm->src[0]->ne[0];
+    const int64_t hc       = rms_norm->src[0]->ne[1];
+    const int64_t n_tokens = rms_norm->src[0]->ne[2];
+    const int64_t hc_dim   = n_embd * hc;
+    const int64_t n_lo     = w_up->ne[0];
+
+    if (hc != DSV4_HC || (n_embd & 7) != 0 || (n_lo & 3) != 0 || ((n_lo + hc) & 3) != 0 ||
+            n_tokens < 64 || n_tokens > 65535) {
+        return false;
+    }
+
+    const float scale_in  = ggml_get_op_params_f32(scale_node, 0);
+    const float scale_pre = ggml_get_op_params_f32(mixed, 0);
+    if (ggml_get_op_params_f32(scale_node, 1) != 0.0f) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+
+    // 1. RMSNorm + Mul -> direct F16 xn_f16 [hc_dim, n_tokens] (halves DRAM write!)
+    ggml_cuda_pool_alloc<half> xn_f16(ctx.pool(), (size_t) hc_dim * n_tokens);
+    if (((uintptr_t) xn_f16.get() & 15u) != 0u) {
+        return false;
+    }
+    if (!ggml_cuda_op_rms_norm_mul_opt(ctx, nullptr, rms_norm, norm_mul, xn_f16.get(), nullptr)) {
+        return false;
+    }
+
+    // 2. w_down_inject * xn_f16 -> F32 scale_node->data with alpha=scale_in (drops convert + scale!)
+    ggml_cuda_dsv4_hc_gemm_f16(ctx, w_down_inject, xn_f16.get(), n_tokens,
+        scale_node->data, /*out_is_f16=*/ false, scale_in, /*is_hc_up=*/ false);
+
+    // 3. Fused strided SiLU + F32->F16: scale_node[0:n_lo, :] -> lo_f16[n_lo, n_tokens]
+    ggml_cuda_pool_alloc<half> lo_f16(ctx.pool(), (size_t) n_lo * n_tokens);
+    {
+        const int64_t n_lo4 = n_lo >> 2;
+        const int64_t src_s1_4 = (scale_node->nb[1] / sizeof(float)) >> 2;
+        const int bs = (n_lo4 <= 64) ? 64 : 128;
+        const dim3 grid((unsigned int) ((n_lo4 + bs - 1) / bs), (unsigned int) n_tokens, 1);
+        dsv4_hc_silu_strided_f32_to_f16_kernel<<<grid, bs, 0, stream>>>(
+            (const float *) scale_node->data, lo_f16.get(), n_lo4, src_s1_4);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    // 4. w_up * lo_f16 -> F16 gate_f16 [hc_dim, n_tokens] (CUBLAS_COMPUTE_32F, ALGO4/3!)
+    ggml_cuda_pool_alloc<half> gate_f16(ctx.pool(), (size_t) hc_dim * n_tokens);
+    if (((uintptr_t) gate_f16.get() & 15u) != 0u) {
+        return false;
+    }
+    ggml_cuda_dsv4_hc_gemm_f16(ctx, w_up, lo_f16.get(), n_tokens,
+        gate_f16.get(), /*out_is_f16=*/ true, 1.0f, /*is_hc_up=*/ true);
+
+    // 5. Gated hc_pre: F16 xn + F16 gate -> F32 mixed (and optional F16 mixed_f16)
+    {
+        const int64_t n_embd8 = n_embd >> 3;
+        const int bs = 256;
+        const dim3 grid((unsigned int) ((n_embd8 + bs - 1) / bs), (unsigned int) n_tokens, 1);
+        if (mixed_f16 != nullptr && ((uintptr_t) mixed_f16 & 15u) == 0u) {
+            dsv4_hc_pre_vec8_f16_to_f32<true><<<grid, bs, 0, stream>>>(
+                xn_f16.get(), gate_f16.get(), (float *) mixed->data, mixed_f16, n_embd8, scale_pre);
+        } else {
+            dsv4_hc_pre_vec8_f16_to_f32<false><<<grid, bs, 0, stream>>>(
+                xn_f16.get(), gate_f16.get(), (float *) mixed->data, nullptr, n_embd8, scale_pre);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+    return true;
 }
