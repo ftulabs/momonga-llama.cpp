@@ -23,6 +23,14 @@
 #include <initializer_list>
 #include <unordered_map>
 
+// Defined in mmvq-moe-grouped.cuh (included by mmid.cu) to avoid rebuilding ggml-cuda.cu.
+bool ggml_cuda_should_use_moe_grouped_glu(
+        const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu);
+void ggml_cuda_mul_mat_vec_q_moe_grouped_glu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_gate, const ggml_tensor * w_up,
+        const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * glu);
+
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
@@ -1100,7 +1108,8 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
             // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
-            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
+            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) &&
+                (ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up) || ggml_cuda_should_use_moe_grouped_glu(ffn_up, ffn_gate, glu));
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
         }
@@ -3066,6 +3075,13 @@ int ggml_cuda_try_fuse(
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
                 ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
+            if (op == GGML_OP_MUL_MAT_ID && ggml_cuda_should_use_moe_grouped_glu(up, gate, glu)) {
+                ggml_cuda_mul_mat_vec_q_moe_grouped_glu(*cuda_ctx, gate->src[0], src0, src1, ids, glu);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
