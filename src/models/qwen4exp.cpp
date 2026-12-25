@@ -4,8 +4,29 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <tuple>
+#include <map>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#ifndef Q4E_NR_IO_URING_SETUP
+#define Q4E_NR_IO_URING_SETUP 425
+#endif
+#ifndef Q4E_NR_IO_URING_ENTER
+#define Q4E_NR_IO_URING_ENTER 426
+#endif
+#endif
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1404,28 +1425,417 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
 // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
 
+// Direct-mapped userspace row cache + batched Linux io_uring reader for lazy PLE tables.
+// Eliminates serial madvise(MADV_WILLNEED) syscalls and removes the CPU ggml_get_rows graph split.
+// Env overrides:
+//   LLAMA_QWEN4_PLE_FAST=0      -> fall back to stock ggml_get_rows + madvise prefetch
+//   LLAMA_QWEN4_PLE_CACHE_MB=40 -> direct-mapped row cache budget in MiB (default 40)
+static bool qwen4exp_ple_fast_enabled() {
+    static const bool enabled = [] {
+        const char * env = std::getenv("LLAMA_QWEN4_PLE_FAST");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static size_t qwen4exp_ple_cache_bytes() {
+    static const size_t bytes = [] {
+        const char * env = std::getenv("LLAMA_QWEN4_PLE_CACHE_MB");
+        const int mb = (env != nullptr && std::atoi(env) > 0) ? std::atoi(env) : 40;
+        return (size_t) mb * 1024u * 1024u;
+    }();
+    return bytes;
+}
+
+#if defined(__linux__)
+struct qwen4exp_ple_uring {
+    int fd = -1;
+    void * sq_ptr = nullptr;
+    size_t sq_sz = 0;
+    void * cq_ptr = nullptr;
+    size_t cq_sz = 0;
+    struct io_uring_sqe * sqes = nullptr;
+    size_t sqes_sz = 0;
+    bool single_mmap = false;
+
+    uint32_t * sq_head = nullptr;
+    uint32_t * sq_tail = nullptr;
+    uint32_t * sq_mask = nullptr;
+    uint32_t * sq_array = nullptr;
+
+    uint32_t * cq_head = nullptr;
+    uint32_t * cq_tail = nullptr;
+    uint32_t * cq_mask = nullptr;
+    struct io_uring_cqe * cqes = nullptr;
+
+    uint32_t ring_entries = 0;
+
+    bool init(uint32_t entries) {
+        struct io_uring_params p;
+        std::memset(&p, 0, sizeof(p));
+        fd = (int) syscall(Q4E_NR_IO_URING_SETUP, entries, &p);
+        if (fd < 0) {
+            return false;
+        }
+        ring_entries = p.sq_entries;
+        sq_sz = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
+        cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+        if (p.features & IORING_FEAT_SINGLE_MMAP) {
+            const size_t mx = std::max(sq_sz, cq_sz);
+            sq_sz = cq_sz = mx;
+            single_mmap = true;
+        }
+        sq_ptr = mmap(nullptr, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+        if (sq_ptr == MAP_FAILED) {
+            close_ring();
+            return false;
+        }
+        if (single_mmap) {
+            cq_ptr = sq_ptr;
+        } else {
+            cq_ptr = mmap(nullptr, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+            if (cq_ptr == MAP_FAILED) {
+                close_ring();
+                return false;
+            }
+        }
+        sqes_sz = p.sq_entries * sizeof(struct io_uring_sqe);
+        sqes = (struct io_uring_sqe *) mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+        if (sqes == MAP_FAILED) {
+            sqes = nullptr;
+            close_ring();
+            return false;
+        }
+        sq_head  = (uint32_t *) ((char *) sq_ptr + p.sq_off.head);
+        sq_tail  = (uint32_t *) ((char *) sq_ptr + p.sq_off.tail);
+        sq_mask  = (uint32_t *) ((char *) sq_ptr + p.sq_off.ring_mask);
+        sq_array = (uint32_t *) ((char *) sq_ptr + p.sq_off.array);
+
+        cq_head  = (uint32_t *) ((char *) cq_ptr + p.cq_off.head);
+        cq_tail  = (uint32_t *) ((char *) cq_ptr + p.cq_off.tail);
+        cq_mask  = (uint32_t *) ((char *) cq_ptr + p.cq_off.ring_mask);
+        cqes     = (struct io_uring_cqe *) ((char *) cq_ptr + p.cq_off.cqes);
+        return true;
+    }
+
+    void close_ring() {
+        if (sqes && sqes != MAP_FAILED) munmap(sqes, sqes_sz);
+        if (cq_ptr && cq_ptr != MAP_FAILED && !single_mmap) munmap(cq_ptr, cq_sz);
+        if (sq_ptr && sq_ptr != MAP_FAILED) munmap(sq_ptr, sq_sz);
+        if (fd >= 0) close(fd);
+        sqes = nullptr; cq_ptr = nullptr; sq_ptr = nullptr; fd = -1;
+    }
+
+    ~qwen4exp_ple_uring() { close_ring(); }
+
+    int read_batch(int file_fd, const uint64_t * offs, uint8_t * dst, size_t n, size_t row_bytes, uint32_t qd) {
+        size_t submitted = 0;
+        size_t completed = 0;
+        uint32_t inflight = 0;
+        uint32_t s_tail = __atomic_load_n(sq_tail, __ATOMIC_RELAXED);
+        uint32_t c_head = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+        const uint32_t smask = *sq_mask;
+        const uint32_t cmask = *cq_mask;
+
+        while (completed < n) {
+            const uint32_t s_head = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+            uint32_t queued = 0;
+            while (submitted < n && inflight < qd && (s_tail - s_head) < ring_entries) {
+                const uint32_t slot = s_tail & smask;
+                struct io_uring_sqe * sqe = &sqes[slot];
+                std::memset(sqe, 0, sizeof(*sqe));
+                sqe->opcode    = IORING_OP_READ;
+                sqe->fd        = file_fd;
+                sqe->off       = offs[submitted];
+                sqe->addr      = (uint64_t) (uintptr_t) (dst + submitted * row_bytes);
+                sqe->len       = (uint32_t) row_bytes;
+                sqe->user_data = submitted;
+                sq_array[slot] = slot;
+                ++s_tail;
+                ++submitted;
+                ++inflight;
+                ++queued;
+            }
+            if (queued > 0) {
+                __atomic_store_n(sq_tail, s_tail, __ATOMIC_RELEASE);
+            }
+            const uint32_t min_comp = (submitted < n && inflight >= qd) ? 1u : (uint32_t) (n - completed);
+            if (queued > 0 || min_comp > 0) {
+                const uint32_t wait_n = min_comp > inflight ? inflight : min_comp;
+                const long r = syscall(Q4E_NR_IO_URING_ENTER, fd, queued, wait_n,
+                                       IORING_ENTER_GETEVENTS, nullptr, 0);
+                if (r < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return -errno;
+                }
+            }
+            const uint32_t c_tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+            while (c_head != c_tail) {
+                const struct io_uring_cqe * cqe = &cqes[c_head & cmask];
+                if (cqe->res < (int32_t) row_bytes) {
+                    const size_t i = (size_t) cqe->user_data;
+                    size_t done = 0;
+                    while (done < row_bytes) {
+                        const ssize_t pr = pread(file_fd, dst + i * row_bytes + done, row_bytes - done, (off_t) (offs[i] + done));
+                        if (pr <= 0) {
+                            if (pr < 0 && errno == EINTR) {
+                                continue;
+                            }
+                            return -EIO;
+                        }
+                        done += (size_t) pr;
+                    }
+                }
+                ++c_head;
+                ++completed;
+                --inflight;
+            }
+            __atomic_store_n(cq_head, c_head, __ATOMIC_RELEASE);
+        }
+        return 0;
+    }
+};
+
+struct qwen4exp_ple_cache {
+    std::mutex mtx;
+    int file_fd = -1;
+    uint64_t base_off = 0;
+    size_t row_bytes = 0;
+    size_t row_stride = 0;
+    int64_t n_embd_ple = 0;
+    ggml_to_float_t to_float = nullptr;
+
+    size_t n_slots = 0;
+    size_t mask = 0;
+    std::vector<uint32_t> tags; // 0 = empty, else (uint32_t)row_id + 1
+    std::vector<uint8_t> data;  // n_slots * row_bytes
+
+    qwen4exp_ple_uring ring;
+    bool ring_ok = false;
+
+    // scratch protected by mtx
+    struct miss_entry {
+        int32_t row_id;
+        int32_t pos;
+    };
+    std::vector<miss_entry> misses;
+    std::vector<uint64_t> uniq_offs;
+    std::vector<uint8_t> miss_buf;
+
+    ~qwen4exp_ple_cache() {
+        if (file_fd >= 0) {
+            close(file_fd);
+            file_fd = -1;
+        }
+    }
+
+    bool init(const std::string & path, uint64_t base_file_off, size_t rbytes, size_t rstride,
+              int64_t head_dim, ggml_to_float_t fn) {
+        file_fd = open(path.c_str(), O_RDONLY);
+        if (file_fd < 0) {
+            return false;
+        }
+        base_off = base_file_off;
+        row_bytes = rbytes;
+        row_stride = rstride;
+        n_embd_ple = head_dim;
+        to_float = fn;
+
+        const size_t budget = qwen4exp_ple_cache_bytes();
+        const size_t per_slot = sizeof(uint32_t) + row_bytes;
+        size_t cap = 1;
+        while (cap * 2 * per_slot <= budget && cap < (1u << 22)) {
+            cap *= 2;
+        }
+        n_slots = cap;
+        mask = n_slots - 1;
+        tags.assign(n_slots, 0u);
+        data.resize(n_slots * row_bytes);
+
+        ring_ok = ring.init(256);
+        LLAMA_LOG_INFO("qwen4exp PLE fast cache: %s (base=%" PRIu64 ", row=%zuB, stride=%zuB, slots=%zu, %.1f MiB, io_uring=%d)\n",
+                path.c_str(), base_off, row_bytes, row_stride, n_slots,
+                (double) (n_slots * per_slot) / (1024.0 * 1024.0), ring_ok ? 1 : 0);
+        return true;
+    }
+
+    void fetch_rows(const int32_t * idx, size_t n_rows, int64_t n_table_rows, std::vector<uint8_t> & raw_out) {
+        raw_out.resize(n_rows * row_bytes);
+        std::lock_guard<std::mutex> lock(mtx);
+        misses.clear();
+
+        uint8_t * raw_ptr = raw_out.data();
+        const uint8_t * cdata = data.data();
+        for (size_t i = 0; i < n_rows; ++i) {
+            const int32_t row = idx[i];
+            GGML_ASSERT(row >= 0 && (int64_t) row < n_table_rows);
+            const size_t slot = ((size_t) ((uint32_t) row * 2654435761u)) & mask;
+            const uint32_t tag = (uint32_t) row + 1u;
+            if (tags[slot] == tag) {
+                std::memcpy(raw_ptr + i * row_bytes, cdata + slot * row_bytes, row_bytes);
+            } else {
+                misses.push_back({ row, (int32_t) i });
+            }
+        }
+
+        if (misses.empty()) {
+            return;
+        }
+
+        std::sort(misses.begin(), misses.end(), [](const miss_entry & a, const miss_entry & b) {
+            return a.row_id < b.row_id;
+        });
+
+        uniq_offs.clear();
+        uniq_offs.reserve(misses.size());
+        int32_t prev_row = -1;
+        for (const auto & m : misses) {
+            if (m.row_id != prev_row) {
+                uniq_offs.push_back(base_off + (uint64_t) m.row_id * row_stride);
+                prev_row = m.row_id;
+            }
+        }
+        const size_t n_uniq = uniq_offs.size();
+        miss_buf.resize(n_uniq * row_bytes);
+
+        int rc = -ENOSYS;
+        if (ring_ok) {
+            const uint32_t qd = (uint32_t) std::min<size_t>(n_uniq, 128);
+            rc = ring.read_batch(file_fd, uniq_offs.data(), miss_buf.data(), n_uniq, row_bytes, qd);
+        }
+        if (rc != 0) {
+            auto pread_range = [&](size_t s, size_t e) {
+                for (size_t u = s; u < e; ++u) {
+                    size_t done = 0;
+                    while (done < row_bytes) {
+                        const ssize_t pr = pread(file_fd, miss_buf.data() + u * row_bytes + done,
+                                                 row_bytes - done, (off_t) (uniq_offs[u] + done));
+                        if (pr <= 0) {
+                            if (pr < 0 && errno == EINTR) {
+                                continue;
+                            }
+                            GGML_ABORT("qwen4exp PLE pread failed at offset %" PRIu64 ": %s",
+                                       uniq_offs[u] + done, std::strerror(errno));
+                        }
+                        done += (size_t) pr;
+                    }
+                }
+            };
+            if (n_uniq > 256) {
+                const size_t nt = 4;
+                std::vector<std::thread> th;
+                th.reserve(nt);
+                for (size_t t = 0; t < nt; ++t) {
+                    const size_t s = n_uniq * t / nt;
+                    const size_t e = n_uniq * (t + 1) / nt;
+                    th.emplace_back(pread_range, s, e);
+                }
+                for (auto & x : th) {
+                    x.join();
+                }
+            } else {
+                pread_range(0, n_uniq);
+            }
+        }
+
+        size_t u_idx = (size_t) -1;
+        prev_row = -1;
+        for (const auto & m : misses) {
+            if (m.row_id != prev_row) {
+                ++u_idx;
+                prev_row = m.row_id;
+                const size_t slot = ((size_t) ((uint32_t) m.row_id * 2654435761u)) & mask;
+                tags[slot] = (uint32_t) m.row_id + 1u;
+                std::memcpy(data.data() + slot * row_bytes, miss_buf.data() + u_idx * row_bytes, row_bytes);
+            }
+            std::memcpy(raw_ptr + (size_t) m.pos * row_bytes, miss_buf.data() + u_idx * row_bytes, row_bytes);
+        }
+    }
+};
+
+static std::shared_ptr<qwen4exp_ple_cache> qwen4exp_ple_get_cache(const llama_model & model) {
+    if (!qwen4exp_ple_fast_enabled()) {
+        return nullptr;
+    }
+    const ggml_tensor * ple = model.per_layer_tok_embd;
+    if (!ple || !ple->data || !ple->buffer || !ggml_backend_buffer_is_host(ple->buffer)) {
+        return nullptr;
+    }
+    const auto * traits = ggml_get_type_traits(ple->type);
+    if (!traits || !traits->to_float) {
+        return nullptr;
+    }
+    const size_t row_bytes = ggml_row_size(ple->type, ple->ne[0]);
+    if (ple->nb[1] < row_bytes) {
+        return nullptr;
+    }
+    const uintptr_t ptr = (uintptr_t) ple->data;
+    const auto mappings = model.get_mappings();
+    for (const auto & m : mappings) {
+        const uintptr_t base = (uintptr_t) m.addr;
+        if (m.addr && ptr >= base && (ptr - base) < m.size) {
+            const uint64_t file_off = (uint64_t) (ptr - base);
+            const auto key = std::make_tuple(m.path, file_off, row_bytes, (size_t) ple->nb[1]);
+            static std::mutex reg_mtx;
+            static std::map<std::tuple<std::string, uint64_t, size_t, size_t>, std::shared_ptr<qwen4exp_ple_cache>> reg;
+            std::lock_guard<std::mutex> lock(reg_mtx);
+            auto it = reg.find(key);
+            if (it != reg.end()) {
+                return it->second;
+            }
+            auto c = std::make_shared<qwen4exp_ple_cache>();
+            if (!c->init(m.path, file_off, row_bytes, (size_t) ple->nb[1], ple->ne[0], traits->to_float)) {
+                return nullptr;
+            }
+            reg.emplace(key, c);
+            return c;
+        }
+    }
+    return nullptr;
+}
+#endif
+
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
-                        const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
+                        const llama_kv_cache_context * mctx
+#if defined(__linux__)
+                        , std::shared_ptr<qwen4exp_ple_cache> cache = nullptr
+#endif
+                        ) : model(model), mctx(mctx)
+#if defined(__linux__)
+                        , ple_cache(std::move(cache))
+#endif
+                        {}
     virtual ~llm_graph_input_qwen4exp_ple() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        const int64_t want = (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return (emb ? emb->ne[1] : rows->ne[0]) == want;
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens] (stock fallback)
+    ggml_tensor * emb  = nullptr;   // F32 [ple_head_dim, ple_n_heads * n_tokens] (fast path)
 
     const llama_model & model;
 
     // the predecessor tokens live in the attention KV cells (ext.tok)
     const llama_kv_cache_context * mctx;
 
+#if defined(__linux__)
+    std::shared_ptr<qwen4exp_ple_cache> ple_cache;
+    std::vector<uint8_t> raw_rows;
+    std::vector<float>   f32_rows;
+#endif
+
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<int32_t>     idx;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1448,8 +1858,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t per_gram = hparams.ple_heads_per_ngram;
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
+    const size_t  n_rows   = (size_t) (n_heads * n_tokens);
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    idx.resize(n_rows);
 
     GGML_ASSERT(mctx != nullptr);
 
@@ -1461,11 +1872,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
 
+    int64_t ctx[LLAMA_MAX_PLE_NGRAM];
     for (int64_t i = 0; i < n_tokens; ++i) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
         // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
         ctx[0] = tok_of(i);
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
@@ -1488,6 +1899,43 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             }
         }
     }
+
+#if defined(__linux__)
+    if (emb != nullptr && ple_cache != nullptr) {
+        const ggml_tensor * ple = model.per_layer_tok_embd;
+        ple_cache->fetch_rows(idx.data(), n_rows, ple->ne[1], raw_rows);
+
+        const int64_t head_dim = ple_cache->n_embd_ple;
+        const size_t rbytes = ple_cache->row_bytes;
+        const ggml_to_float_t to_float = ple_cache->to_float;
+        f32_rows.resize(n_rows * (size_t) head_dim);
+
+        if (n_rows > 256) {
+            const size_t nt = 4;
+            std::vector<std::thread> th;
+            th.reserve(nt);
+            for (size_t t = 0; t < nt; ++t) {
+                const size_t s = n_rows * t / nt;
+                const size_t e = n_rows * (t + 1) / nt;
+                th.emplace_back([&, s, e]() {
+                    for (size_t r = s; r < e; ++r) {
+                        to_float(raw_rows.data() + r * rbytes, f32_rows.data() + r * (size_t) head_dim, head_dim);
+                    }
+                });
+            }
+            for (auto & x : th) {
+                x.join();
+            }
+        } else {
+            for (size_t r = 0; r < n_rows; ++r) {
+                to_float(raw_rows.data() + r * rbytes, f32_rows.data() + r * (size_t) head_dim, head_dim);
+            }
+        }
+
+        ggml_backend_tensor_set(emb, f32_rows.data(), 0, f32_rows.size() * sizeof(float));
+        return;
+    }
+#endif
 
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
@@ -1539,6 +1987,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
         const llama_memory_hybrid_idx_context * mctx_hyb) {
     const int64_t n_heads = hparams.ple_n_heads;
+
+#if defined(__linux__)
+    std::shared_ptr<qwen4exp_ple_cache> cache = qwen4exp_ple_get_cache(model);
+    if (cache != nullptr) {
+        auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn(), std::move(cache));
+        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_input(ple_inp->emb);
+        ggml_tensor * emb = ple_inp->emb;
+        res->add_input(std::move(ple_inp));
+
+        if (model.per_layer_tok_embd_s) {
+            emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
+        }
+        emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
+        cb(emb, "ple_embd", -1);
+
+        return emb;
+    }
+#endif
 
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
