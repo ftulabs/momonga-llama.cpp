@@ -148,13 +148,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
                 rank, n_pred, n_pos, n_blocks);
 
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
-        ggml_tensor * cond  = ggml_mul(ctx0, predecessor, ggml_repeat(ctx0, gate_bcast, predecessor));
+        ggml_tensor * cond  = ggml_mul(ctx0, predecessor, gate_bcast);
         ggml_tensor * score = ggml_mul_mat(ctx0, successor, cond);
         if (n_pred == 1) {
             score = ggml_repeat_4d(ctx0, score, top_k, top_k, n_pos, n_blocks);
         }
         ggml_tensor * unary_bcast = ggml_reshape_4d(ctx0, unary_run, top_k, 1, n_pos, n_blocks);
-        score = ggml_add(ctx0, score, ggml_repeat(ctx0, unary_bcast, score));
+        score = ggml_add(ctx0, score, unary_bcast);
         if (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f) {
             const float cap = hparams.f_final_logit_softcapping;
             score = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, score, 1.0f / cap)), cap);
