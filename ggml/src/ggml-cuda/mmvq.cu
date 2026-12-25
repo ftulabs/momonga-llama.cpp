@@ -641,6 +641,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
             case 6:
             case 7:
             case 8:
+                if (halve_iters && type == GGML_TYPE_Q8_0) {
+                    return 1;
+                }
                 return 2;
             default:
                 return 1;
@@ -711,7 +714,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             case 6:
             case 7:
             case 8:
-                return 2;
+                return table_id == MMVQ_PARAMETERS_TURING ? 4 : 2;
             default:
                 return 1;
         }
