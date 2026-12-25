@@ -175,6 +175,19 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K)) {
         return false;
     }
+    // On Volta (sm_72), unfuse IQ4_XS MUL_MAT_ID for ne[2] in 2..6 so it routes through
+    // the unique-expert grouped MoE MMVQ kernel instead of per-slot fused gate+up.
+    if (tensor->op == GGML_OP_MUL_MAT_ID && src0->type == GGML_TYPE_IQ4_XS &&
+        GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING &&
+        dst->ne[2] >= 2 && dst->ne[2] <= 6) {
+        static const bool moe_grouped_enabled = [] {
+            const char * env = getenv("GGML_CUDA_MOE_GROUPED");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (moe_grouped_enabled) {
+            return false;
+        }
+    }
     //we only support fusion for ncols_dst = 1
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
         return false;

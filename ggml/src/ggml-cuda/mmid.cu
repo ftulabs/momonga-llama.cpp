@@ -375,3 +375,4 @@ void ggml_cuda_launch_mm_ids_helper(
 }
 
 #include "mmq-volta-wmma.cuh"
+#include "mmvq-moe-grouped.cuh"

@@ -2861,6 +2861,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 if (ne2 <= mmvq_mmid_max) {
                     const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
                     const char * preq_y = ggml_cuda_get_or_quantize_q8_1(ctx, src1);
+                    if (!fold && ggml_cuda_should_use_moe_grouped(src0, src1, ids, dst, cc)) {
+                        const char * q8_y = preq_y ? preq_y : (const char *) ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
+                        if (q8_y != nullptr) {
+                            ggml_cuda_mul_mat_vec_q_moe_grouped(ctx, src0, src1, ids, dst, q8_y);
+                            return false;
+                        }
+                    }
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr, preq_y);
                     return fold;
                 }
@@ -4342,6 +4349,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
+    ggml_cuda_moe_grouped_reset_cache(cuda_ctx->device);
 
     return GGML_STATUS_SUCCESS;
 }
