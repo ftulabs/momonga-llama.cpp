@@ -1787,8 +1787,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
 
-            // greedy keeps temperature 1, sampling uses the target's
-            const float temp = sample ? dp.temp : 1.0f;
+            // Optional env overrides for draft calibration and optimal lattice decoding.
+            static const float draft_temp_env = [] {
+                const char * e = getenv("DFLASH2_DRAFT_TEMP");
+                return e ? (float) atof(e) : 0.0f;
+            }();
+            static const int viterbi_mode = [] {
+                const char * e = getenv("DFLASH2_VITERBI");
+                return e ? atoi(e) : 0;
+            }();
+
+            // greedy keeps temperature 1, sampling uses the target's (unless DFLASH2_DRAFT_TEMP > 0)
+            const float temp = (draft_temp_env > 0.0f) ? draft_temp_env : (sample ? dp.temp : 1.0f);
 
             if (sample && dflash2_seed[seq_id] != dp.seed) {
                 dflash2_seed[seq_id] = dp.seed;
@@ -1799,54 +1809,166 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
-            int32_t predecessor = 0;
-            for (int32_t i = 1; i < n_block_tokens; ++i) {
-                const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
-                const int32_t top_k = selector_top_k;
-                const float * scores = row + top_k + (size_t) predecessor * top_k;
+            const int32_t top_k   = selector_top_k;
+            const int32_t n_draft = n_block_tokens - 1;
 
-                predecessor = (int32_t) std::distance(scores,
-                        std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
-                    // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
-                    probs.resize(top_k);
-                    float sum = 0.0f;
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
-                        sum += probs[k];
-                    }
-                    if (1.0f / sum < params.p_min) {
-                        break;
-                    }
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] /= sum;
+            auto compute_softmax = [&](const float * scores, float * out_p) {
+                float s_max = scores[0];
+                for (int32_t k = 1; k < top_k; ++k) {
+                    if (scores[k] > s_max) {
+                        s_max = scores[k];
                     }
                 }
-                if (sample) {
-                    // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
-                    sorted_idx.resize(top_k);
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        sorted_idx[k] = k;
-                    }
-                    std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
+                float sum = 0.0f;
+                for (int32_t k = 0; k < top_k; ++k) {
+                    out_p[k] = std::exp((scores[k] - s_max) / temp);
+                    sum += out_p[k];
+                }
+                const float inv = 1.0f / sum;
+                for (int32_t k = 0; k < top_k; ++k) {
+                    out_p[k] *= inv;
+                }
+            };
 
-                    // a round-off overshoot keeps the argmax, which has q > 0
-                    double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
-                    for (const int32_t k : sorted_idx) {
-                        u -= probs[k];
-                        if (u < 0.0) {
-                            predecessor = k;
+            if (!sample && n_draft > 0 && (viterbi_mode == 1 || viterbi_mode == 2)) {
+                probs.resize(top_k);
+                if (viterbi_mode == 1) {
+                    // Mode 1: standard log-softmax Viterbi DP over n_draft x top_k lattice.
+                    std::vector<float>   dp_prev(top_k, -1e30f);
+                    std::vector<float>   dp_cur(top_k, -1e30f);
+                    std::vector<int32_t> back((size_t) n_draft * top_k, 0);
+                    std::vector<float>   edge_p((size_t) n_draft * top_k * top_k, 0.0f);
+
+                    for (int32_t i = 0; i < n_draft; ++i) {
+                        const float * row = lattice + (size_t) (beg + i + 1) * n_embd_dec;
+                        const int32_t p_end = (i == 0) ? 1 : top_k;
+                        std::fill(dp_cur.begin(), dp_cur.end(), -1e30f);
+                        for (int32_t p = 0; p < p_end; ++p) {
+                            const float * scores = row + top_k + (size_t) p * top_k;
+                            float * ep = edge_p.data() + ((size_t) i * top_k + p) * top_k;
+                            compute_softmax(scores, ep);
+                            const float base = (i == 0) ? 0.0f : dp_prev[p];
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                const float cand = base + std::log(std::max(ep[k], 1e-30f));
+                                if (cand > dp_cur[k]) {
+                                    dp_cur[k] = cand;
+                                    back[(size_t) i * top_k + k] = p;
+                                }
+                            }
+                        }
+                        dp_prev.swap(dp_cur);
+                    }
+
+                    int32_t best_end = (int32_t) std::distance(dp_prev.begin(),
+                            std::max_element(dp_prev.begin(), dp_prev.end()));
+                    std::vector<int32_t> path(n_draft, 0);
+                    for (int32_t i = n_draft - 1; i >= 0; --i) {
+                        path[i] = best_end;
+                        best_end = back[(size_t) i * top_k + best_end];
+                    }
+
+                    int32_t prev = 0;
+                    for (int32_t i = 0; i < n_draft; ++i) {
+                        const float p_tok = edge_p[((size_t) i * top_k + prev) * top_k + path[i]];
+                        if (params.p_min > 0.0f && p_tok < params.p_min) {
                             break;
                         }
+                        const float * row = lattice + (size_t) (beg + i + 1) * n_embd_dec;
+                        result.push_back((llama_token) row[path[i]]);
+                        prev = path[i];
+                    }
+                } else {
+                    // Mode 2: backward Bellman DP maximizing expected accepted length.
+                    std::vector<float>   v_next(top_k, 0.0f);
+                    std::vector<float>   v_cur(top_k, 0.0f);
+                    std::vector<int32_t> best_k((size_t) n_draft * top_k, 0);
+                    std::vector<float>   best_p((size_t) n_draft * top_k, 0.0f);
+
+                    for (int32_t i = n_draft - 1; i >= 0; --i) {
+                        const float * row = lattice + (size_t) (beg + i + 1) * n_embd_dec;
+                        const int32_t p_end = (i == 0) ? 1 : top_k;
+                        for (int32_t p = 0; p < p_end; ++p) {
+                            const float * scores = row + top_k + (size_t) p * top_k;
+                            compute_softmax(scores, probs.data());
+                            float   bv = -1.0f;
+                            int32_t bk = 0;
+                            float   bp = 0.0f;
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                const float val = probs[k] * (1.0f + v_next[k]);
+                                if (val > bv) {
+                                    bv = val;
+                                    bk = k;
+                                    bp = probs[k];
+                                }
+                            }
+                            v_cur[p] = bv;
+                            best_k[(size_t) i * top_k + p] = bk;
+                            best_p[(size_t) i * top_k + p] = bp;
+                        }
+                        v_next.swap(v_cur);
                     }
 
-                    auto & q = dp.result_q->emplace_back();
-                    q.reserve(top_k);
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                    int32_t prev = 0;
+                    for (int32_t i = 0; i < n_draft; ++i) {
+                        const int32_t k = best_k[(size_t) i * top_k + prev];
+                        const float   p_tok = best_p[(size_t) i * top_k + prev];
+                        if (params.p_min > 0.0f && p_tok < params.p_min) {
+                            break;
+                        }
+                        const float * row = lattice + (size_t) (beg + i + 1) * n_embd_dec;
+                        result.push_back((llama_token) row[k]);
+                        prev = k;
                     }
                 }
-                result.push_back((llama_token) row[predecessor]);
+            } else {
+                int32_t predecessor = 0;
+                for (int32_t i = 1; i < n_block_tokens; ++i) {
+                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                    const float * scores = row + top_k + (size_t) predecessor * top_k;
+
+                    predecessor = (int32_t) std::distance(scores,
+                            std::max_element(scores, scores + top_k));
+                    if (params.p_min > 0.0f || sample) {
+                        // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                        probs.resize(top_k);
+                        float sum = 0.0f;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
+                            sum += probs[k];
+                        }
+                        if (1.0f / sum < params.p_min) {
+                            break;
+                        }
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[k] /= sum;
+                        }
+                    }
+                    if (sample) {
+                        // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
+                        sorted_idx.resize(top_k);
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            sorted_idx[k] = k;
+                        }
+                        std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
+
+                        // a round-off overshoot keeps the argmax, which has q > 0
+                        double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
+                        for (const int32_t k : sorted_idx) {
+                            u -= probs[k];
+                            if (u < 0.0) {
+                                predecessor = k;
+                                break;
+                            }
+                        }
+
+                        auto & q = dp.result_q->emplace_back();
+                        q.reserve(top_k);
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                        }
+                    }
+                    result.push_back((llama_token) row[predecessor]);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
