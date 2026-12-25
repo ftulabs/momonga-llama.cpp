@@ -2259,7 +2259,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         if (cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING &&
                 cu_data_type_a == CUDA_R_16F && cu_data_type_b == CUDA_R_16F &&
                 ne10 >= 3 * ne01 && ne10 >= 6144 && ne11 >= 64 &&
-                (ne01 % 8) == 0 && (ne10 % 8) == 0 && (s01 % 8) == 0 && (s11 % 8) == 0 && (ldc % 8) == 0) {
+                (ne01 % 4) == 0 && (ne10 % 8) == 0 && (s01 % 8) == 0 && (s11 % 8) == 0 && (ldc % 4) == 0) {
             if (ne10 >= 4 * ne01 || ne11 <= 512) {
                 algo = ne11 >= 256 ? CUBLAS_GEMM_ALGO4_TENSOR_OP :
                        ne11 >= 128 ? CUBLAS_GEMM_ALGO6_TENSOR_OP :
