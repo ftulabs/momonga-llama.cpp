@@ -701,7 +701,7 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile,
               bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle,
-              typename T_src, typename T_dst>
+              typename T_src, typename T_dst, bool indices_in_smem = false>
 struct flash_attn_load_tile_impl;
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
@@ -775,8 +775,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
     }
 };
 
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, half2, half2> {
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, bool indices_in_smem>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, half2, half2, indices_in_smem> {
     static __device__ __forceinline__ void load(
             const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
             const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
@@ -786,6 +786,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
         static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
         static_assert(J % 8 == 0, "bad J");
         static_assert((J/2) % cpy_ne == 0, "bad J");
+        GGML_UNUSED(k_VKQ_0);
         GGML_UNUSED(indices);
 
         // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
@@ -820,11 +821,11 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
                     const half2 * src;
                     if constexpr (use_sparse) {
-                        const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+                        const int32_t index = indices_in_smem ? indices[i] : (i < i_sup ? indices[k_VKQ_0 + i] : -1);
                         src = index >= 0 ? KV + int64_t(index)*stride_KV + k*cpy_ne : zero;
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
-                            const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                            const int64_t i_KV = indices_in_smem ? int64_t(indices[i]) : (indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i);
                             src = KV + i_KV*stride_KV + k*cpy_ne;
                         } else {
                             src = KV + int64_t(k_VKQ_0 + i)*stride_KV + k*cpy_ne;
@@ -1012,11 +1013,11 @@ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_che
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
 
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst, bool indices_in_smem = false>
 static __device__ __forceinline__ void flash_attn_load_tile(
         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
-    flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, T_src, T_dst>::load(
+    flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, T_src, T_dst, indices_in_smem>::load(
         KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices);
 }
 

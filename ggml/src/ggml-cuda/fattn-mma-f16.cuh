@@ -134,7 +134,7 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512, 64, 256, 1,  32, 160, 128,  64, 1, false);
 
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 32, 128, 2, 32, 128, 128, 64, 1, false);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 64, 128, 2, 32, 128, 64, 128, 2, false);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 64, 256, 1, 64, 128, 128, 64, 1, false);
 
     // TODO tune specifically for Volta
     return ggml_cuda_fattn_mma_get_config_ampere(DKQ, DV, ncols);
@@ -560,6 +560,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int stride_tile_V = V_is_K_view ? stride_tile_K : (swz ? nbatch_V2 : nbatch_V2 + 4);
 
     const int k_VKQ_0 = kb0 * nbatch_fa;
+    // Cache KV row indices once per tile in shared memory for nbatch_fa >= 64 so the
+    // 7x-unrolled load_step does not reload indices[k_VKQ_0 + i] or spill across K/V loads.
+    // Kept off for nbatch_fa < 64 (e.g. ncols=32 occ=2) where the extra barrier hurts overlap.
+    __shared__ int32_t tile_idx[(KV_indirection && nstages <= 1 && nbatch_fa >= 64) ? nbatch_fa : 1];
+    if constexpr (nstages <= 1 && KV_indirection && nbatch_fa >= 64) {
+        const int tid = threadIdx.y * warp_size + threadIdx.x;
+        for (int t = tid; t < nbatch_fa; t += nwarps * warp_size) {
+            if constexpr (use_sparse) {
+                tile_idx[t] = (t < k_VKQ_sup) ? indices[k_VKQ_0 + t] : -1;
+            } else {
+                tile_idx[t] = (t < k_VKQ_sup) ? (indices ? max(indices[k_VKQ_0 + t], 0) : k_VKQ_0 + t) : 0;
+            }
+        }
+        __syncthreads();
+    }
 #if defined(TURING_MMA_AVAILABLE)
     T_C_KQ KQ_C[nbatch_fa/(np*(cols_per_warp == 8 ? T_C_KQ::I : T_C_KQ::J))];
 #elif defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
@@ -595,8 +610,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         if constexpr (nstages <= 1) {
             const int k0_diff = (k0_stop < DKQ/2 ? k0_stop : DKQ/2) - k0_start; // Only load the real head size from global memory.
             constexpr bool use_cp_async = nstages == 1;
-            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
-                (K_h2 + k0_start, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices);
+            constexpr bool smem_idx_K = KV_indirection && !use_cp_async && nbatch_fa >= 64 && std::is_same_v<T_K, half2>;
+            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2, smem_idx_K>
+                (K_h2 + k0_start, tile_K, k0_diff, stride_K, smem_idx_K ? 0 : k_VKQ_0, k_VKQ_sup, smem_idx_K ? tile_idx : indices);
             if (use_cp_async) {
                 cp_async_wait_all();
             }
@@ -949,8 +965,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             const int i0_diff = ((DVp == DV || i0_stop < DV) ? i0_stop : DV) - i0_start; // Only load the real head size from global memory.
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
                 constexpr bool use_cp_async = nstages == 1;
-                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
-                    (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+                constexpr bool smem_idx_V = KV_indirection && !use_cp_async && nbatch_fa >= 64 && std::is_same_v<T_V, half2>;
+                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2, smem_idx_V>
+                    (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, smem_idx_V ? 0 : k_VKQ_0, k_VKQ_sup, smem_idx_V ? tile_idx : indices);
                 if (use_cp_async) {
                     cp_async_wait_all();
                 }
