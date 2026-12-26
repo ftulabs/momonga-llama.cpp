@@ -1,98 +1,178 @@
-# AGENTS.md - notes for agents working in this fork
+# AGENTS.md - single source of truth for momonga-llama.cpp
 
-This is `ftulabs/momonga-llama.cpp`, a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
-that carries CUDA, speculative decoding, and long-context optimizations for **Jetson AGX Xavier (Volta sm_72, CUDA 11.4)**.
-Read [JETSON-XAVIER.md](JETSON-XAVIER.md) for detailed analysis of the kernel changes, [README.md](README.md) for the build recipe and launch command, and [KNOWN-GOOD.md](KNOWN-GOOD.md) for the verified production configuration.
+This is `ftulabs/momonga-llama.cpp`, a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp).
+All active optimization rules, repo state, verified measurements, build recipes, hardware quirks,
+and the roadmap live in this file. Raw dated experiment reports remain archived in `findings/`.
+Do not recreate duplicated top-level docs (`KNOWN-GOOD.md`, `FINDINGS.md`, `TODO.md`, `HANDOFF.md`,
+`OPTIMIZATION-GUIDE.md`, `JETSON-XAVIER.md`).
 
-The upstream contribution rules in
-[ggml-org/llama.cpp AGENTS.md](https://github.com/ggml-org/llama.cpp/blob/master/AGENTS.md) are
-for PRs against upstream and **do not apply here** - the upstream file says so itself. What
-replaces them follows.
-
----
-
-## Rules
-
-1. **`origin` is this fork, `upstream` is `ggml-org/llama.cpp`.** Pushing to `origin` is normal
-   and expected. **Never push to `upstream`, never open a PR against `ggml-org`, never send a
-   patch anywhere else.** These changes are board-specific and will not be accepted upstream.
-2. **Commit only after the change is built and measured, not before.** A commit message must state
-   what was measured: the number, the config it was measured in, and the base commit. A change
-   that "should" be faster and has not been run does not get committed as an improvement.
-3. **Verify a rebase instead of assuming it.** If upstream touches `ggml/src/ggml-cuda/`,
-   `common/speculative.cpp`, or `src/llama-context.cpp`, rebuild and re-measure before repeating
-   any number.
-4. **ASCII only** in code, comments, commits, and docs. No em dashes, no arrows, no curly quotes.
-5. **Comments are 1-2 lines** and explain why, not what. Do not hard-wrap comments to a column.
-6. **Do not benchmark with `GGML_CUDA_OP_TIME` set.** It disables CUDA graphs and costs real
-   time; it is for attributing shares, not for tok/s.
-7. **The experiment hooks stay off by default.** `GGML_CUDA_MOE_RPB`, `GGML_CUDA_MMID_MAX_BATCH`,
-   `GGML_CUDA_SMALLK` and `GGML_CUDA_OP_TIME` must all be unset for the documented numbers to
-   apply. If a hook is added, it defaults to upstream behaviour or it is not added.
-8. **Update documentation with every finding or code change.** Whenever an experiment is completed
-   or code is modified, write the finding in `findings/<model-architecture>/YYYY-MM-DD-<topic>.md`, update `FINDINGS.md`,
-   `findings/README.md`, `OPTIMIZATION-GUIDE.md`, `TODO.md`, `KNOWN-GOOD.md`, `AGENTS.md`, `README.md`, and `JETSON-XAVIER.md`,
-   and commit to `origin`. Stale documentation wastes expensive GPU cycles.
-9. **Adopt ServerBench Rejection Hierarchy & Latency-Qualified Scoring (arXiv:2611.06841).**
-   A microbenchmark can only reject a candidate; it can never accept one. Only an end-to-end scored scenario with independent correctness verification and SLA attainment (p90 TTFT and p90 TPOT) can accept a candidate. Throughput must be evaluated alongside energy efficiency (Tokens per Joule via `tegrastats` power rails) using `bench/serverbench_eval.py`.
+Upstream contribution rules in `ggml-org/llama.cpp` do not apply here. Follow the rules below.
 
 ---
 
-## What has been measured (do not re-derive)
+## 1. Current State (updated 2026-12-26)
 
-- **43.08 - 43.97 tok/s speculative decode** median on 400-600 tokens (and **47.5 - 48.4 tok/s** steady-state generation once `<think>` reasoning tags conclude), with draft acceptance 0.968 - 0.975 and mean draft length 5.53 - 5.75 on `Cyber-Tiel-Coder-35B-A3B-tg.gguf`. The stack underneath:
-  - 31.50 stock unpatched `n-max 3` baseline.
-  - 34.30 - 34.49 from the sm_72 MoE MMVQ dispatch patch (`blockIdx.z`).
-  - 35.07 from the 64-register MoE launch bounds.
-  - 36.56 from dense MMVQ 4 rows per block + 64 KB carveout + wider `small_k`.
-  - 36.63 from non-contiguous concat geometry.
-  - 36.93 from backend sampling (`-bs`).
-  - **43.08 - 43.97** from single-sync sampling (PR #30196) and GPU draft sampler offload (`9c26dfe`), eliminating host sampling roundtrips and CPU idle overhead, paired with reduced draft LM head vocabulary (`--spec-draft-vocab`) and hardware CUB radix sorting on CUDA 11.4 (`1f33695`).
-- **2,025 - 2,070 tok/s long-context prefill** via TokenGate (`--tokengate --tokengate-fa`):
-  - In layers 0..3, dense evaluation runs at decoupled ubatch (`TG_UBATCH=512`).
-  - In layers 4..40, 85-95% of tokens are pruned, evaluating only kept tokens ($K=350-400$).
-  - Client wire TTFT collapses to **4.79 s at 9.6k tokens** and **11.15 s at 22.1k tokens**.
-  - High-accuracy needle mode ($K=2000, W=2$) runs at **1,715 tok/s** with 100% exact needle retrieval (`BLUE-VELVET-99`) verified.
-- **262,144 context allocation (`-c 262144`)** with `q8_0` KV cache verified live. Because the hybrid model has 30 recurrent DeltaNet layers ($O(1)$ memory per token) and only 11 attention layers, KV cache at 262k consumes only 8.25 GB, leaving **4.4 GB of free RAM headroom** on the 32 GB Xavier and sustaining **43.08 tok/s** decode.
-- **Without the MTP drafter, `-ub` is free and prefill is 2.6x faster on dense models.** With `--spec-type none`, decode does not move with width: **215.8 tok/s prefill / 53.3 s TTFT at 11,484 tokens with `-ub 2048`**, against 83.8 tok/s at `-ub 32`. Plain decode is **27.86 tok/s** (`-bs`) with `Q4KM-all-q4k.gguf` (23.75 at 8.8k context). MTP cannot re-attach to the retyped file without retraining (acceptance drops to 0.64583, decode collapses to 23.35 tok/s).
-- **The board is not bandwidth-starved**: a full speculation pass moves about 8.1 GB in 171 ms, which is 47 GB/s or 43% of the measured 110 GB/s peak sequential ceiling. In situ the MoE is measured as a pure DRAM stream at 44-52 GB/s whose cost is linear in tokens with no intercept.
-- **Measurement discipline:** 5 reps and median for anything under 2%, pre-register predictions in writing before running experiments (Rule 1), evaluate draft acceptance alongside tok/s, use interleaved both-orders testing for flags, and report negative results with equal prominence.
+- **Branch / Remote:** `master` tracking `origin` (`ftulabs/momonga-llama.cpp`).
+- **Upstream sync base:** Merged through `upstream/master` commit `525dba56` (`b13719`, 445 commits) in
+  `d80b51aa`, with newly added upstream CI workflows stripped in `d8995d8e`.
+- **Last code commit:** `3828a387` (`fix(cuda): guard Volta cuBLAS algos and tighten __CUDA_ARCH__ bounds`).
+- **Focus shift:** Active development is moving to **`amd64` CPU + CUDA**. **No ARM CPU (`TL1`)
+  support is planned.** Existing Jetson AGX Xavier (`sm_72`, CUDA 11.4) optimizations remain
+  intact and guarded.
+- **Volta guard audit (verified against `upstream/master`):**
+  - Guarded to `sm_70`..`sm_72` (`cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING` or `volta_mma_available(cc)`):
+    - `ggml_cuda_should_use_volta_wmma_moe` (`ggml/src/ggml-cuda/mmq-volta-wmma.cuh`, compile-time `__CUDA_ARCH__` also tightened in `3828a387`)
+    - `ggml_cuda_should_use_moe_grouped` / `_glu` (`ggml/src/ggml-cuda/mmvq-moe-grouped.cuh`)
+    - `gdn_single_volta` (`ggml/src/ggml-cuda/gated-delta-net-mma.cu`, compile-time `__CUDA_ARCH__` also tightened in `3828a387`)
+    - `ggml_cuda_dsv4_hc_gemm_f16` and wide FP16 cuBLAS algo overrides (`ggml/src/ggml-cuda/mm.cu`)
+    - Dense `Q8_0` halving (`q8_k256_halve`) and `volta_should_halve()` (`ggml/src/ggml-cuda/mmvq.cu`)
+  - **One remaining unguarded Volta-tuned path:** `mul_mat_vec_q_moe` in `ggml/src/ggml-cuda/mmvq.cu`
+    always defaults to `rpw=2`, `nw=2/4` (`blockIdx.z` token mapping) for `Q4_K`/`Q5_K`/`Q6_K`.
+    Tunable via env vars `GGML_CUDA_MOE_RPW`, `GGML_CUDA_MOE_NWARPS`, and per-type overrides
+    (`GGML_CUDA_MOE_Q4K_RPW`, etc.). Has not yet been A/B tested on an MoE model on `amd64` GPUs.
+- **Ternary support currently in repo:**
+  - `GGML_TYPE_PTQ1_0 = 143` (group 128 ternary) is **already present on CPU** (inherited from
+    upstream `b13719` in `ggml/include/ggml.h`, `ggml/src/ggml-cpu/quants.c`, `ggml/src/ggml-cpu/ops.cpp`),
+    along with upstream `TQ1_0` / `TQ2_0`.
+  - **Zero CUDA kernels** exist yet for `PTQ1_0` or `PQ2_0` in `ggml/src/ggml-cuda/`.
 
 ---
 
-## Build and Run
+## 2. Rules
 
-Cross-compile on the dedicated `minh-builder` host (Intel i7-13700, 15 GiB RAM, Ubuntu 24.04) while iterating and testing, then ship `bin/` to the Xavier. Always pass `JOBS=12` (`-j12`) on `minh-builder` so parallel CUDA/C++ compiles stay within 15 GiB RAM. Once an optimization is complete, run one final on-device build (`./build-best.sh`) on the Xavier to confirm:
+1. **`origin` is this fork; `upstream` is `ggml-org/llama.cpp`.** Pushing to `origin` is expected.
+   **Never push to `upstream` or open PRs against `ggml-org`.**
+2. **Commit only after building and verifying** (or explicitly note patch-only in the commit
+   message if unbuilt). Record measured numbers, config, and base commit in the commit message.
+3. **Verify upstream merges/rebases** instead of assuming them. Keep `README.md`, `AGENTS.md`, and
+   `findings/` on rebase (`git checkout --ours`). Strip any upstream `.github/workflows/` CI files
+   brought in by merges.
+4. **ASCII only** in code, comments, commits, and docs.
+5. **Comments are 1-2 lines** explaining why, not what. Do not hard-wrap comments to a column.
+6. **Keep this file current.** Whenever a code change, benchmark, or decision changes repo facts,
+   update `AGENTS.md` in the same commit. Add detailed raw experiment logs under
+   `findings/<model-architecture>/YYYY-MM-DD-<topic>.md` only when worth archiving.
+7. **Experiment hooks stay off / upstream-default** unless verified (`GGML_CUDA_MOE_RPB`,
+   `GGML_CUDA_MMID_MAX_BATCH`, `GGML_CUDA_SMALLK`, `GGML_CUDA_OP_TIME`, `GGML_CUDA_VOLTA_CUBLAS_ALGOS`,
+   `GGML_CUDA_MOE_RPW`, `GGML_CUDA_MOE_NWARPS`). Never benchmark tok/s with `GGML_CUDA_OP_TIME` set
+   (disables CUDA graphs).
+8. **No private tailnet IPs, passwords, or keys** in this repository.
+
+---
+
+## 3. Build and Run
+
+### Native `amd64` + CUDA (primary going forward)
+
+```sh
+cmake -B build-native -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=native \
+  -DLLAMA_BUILD_TESTS=OFF
+cmake --build build-native --target llama-bench llama-server -j$(nproc)
+```
+
+### Cross-compile for Jetson AGX Xavier (`sm_72`, CUDA 11.4) on `minh-builder`
+
+Use `JOBS=12` (`-j12`) on `minh-builder` (i7-13700, 15 GiB RAM, Ubuntu 24.04) so parallel CUDA
+template compiles do not OOM. Run one final on-device `./build-best.sh` build on Xavier to confirm
+when a Xavier optimization is complete.
 
 ```sh
 JOBS=12 ./build-best-amd64.sh
 rsync -av build-volta-amd64/bin/ xavier:/home/triph/juicer/momonga-llama.cpp/build-volta/bin/
 ```
 
-Fallback on-device build and production launch scripts:
+Prerequisites on `amd64` cross-build host: `cmake`, `ninja-build`, `gcc-10-aarch64-linux-gnu`,
+`g++-10-aarch64-linux-gnu`, CUDA 11.4 toolkit (`nvcc` 11.4), and Xavier sysroot at
+`/opt/xavier-sysroot` (including CUDA 11.4 `aarch64` libs + `stubs/`).
+
+### On-device Jetson Xavier build and launchers (fallback)
 
 ```sh
 ./build-best.sh
 ./run-best.sh
+./runbest/run-qwen4-35b-a3b.sh
+./runbest/run-huihui-qwen4-35b-a3b.sh
 ```
-
-Or run manual CMake and server commands as documented in [README.md](README.md).
 
 ---
 
-## Repository Documentation
+## 4. Verified Measurements
 
-All documentation and measurement records live **directly inside this repository**:
+### `amd64` Ampere Parity Check (2026-12-26, commit `3828a387`)
 
-- [OPTIMIZATION-GUIDE.md](OPTIMIZATION-GUIDE.md): Cross-architecture optimization playbook, recipes, and decision tree for agents.
-- [KNOWN-GOOD.md](KNOWN-GOOD.md): Validated best configuration and reproduction line.
-- [FINDINGS.md](FINDINGS.md): Chronology and executive summary of all experiments.
-- [findings/](findings/): Complete directory of experimental records organized by architecture.
-  - [findings/cyber-tiel-qwen35moe/](findings/cyber-tiel-qwen35moe/): 58 dated reports on the completed Cyber-Tiel-Coder-35B-A3B / Qwen3.5-35B-A3B MTP campaign.
-- [TODO.md](TODO.md): Task roadmap and closed-do-not-retest register.
-- [HANDOFF.md](HANDOFF.md): Engineering handoff notes, machine telemetry, and profiling instructions.
-- [JETSON-XAVIER.md](JETSON-XAVIER.md): Comprehensive deep dive into sm_72 CUDA kernels.
+Hardware: RTX 3050 Laptop GPU (`sm_86`, 3,790 MiB VRAM), CUDA 13.5, `lfm3 1.7B Q4_K - Medium`
+(dense 1.73B), `llama-bench -p 512,2048 -n 256 -r 5 -ngl 99`:
 
-## Maintenance and Rebase
+| Build | `pp512` (tok/s) | `pp2048` (tok/s) | `tg256` (tok/s) |
+| --- | ---: | ---: | ---: |
+| Fork default (`3828a387`, `RPW=2`) | 5462.36 +/- 47.53 | 5451.82 +/- 5.29 | 142.92 +/- 0.05 |
+| Fork (`RPW=1`, `NW=2`) | 5439.01 +/- 36.00 | 5440.55 +/- 10.01 | 142.83 +/- 0.03 |
+| Stock (`525dba56`) | 5423.33 +/- 52.98 | 5464.69 +/- 8.98 | 143.01 +/- 0.03 |
 
-`README.md`, `AGENTS.md`, `OPTIMIZATION-GUIDE.md`, `JETSON-XAVIER.md`, `KNOWN-GOOD.md`, `FINDINGS.md`, `TODO.md`, `HANDOFF.md`, and `findings/` are fork-owned and will conflict when rebasing onto upstream. Keep the fork version (`git checkout --ours <file>`). Everything else in the tree stays aligned with upstream.
+Result: zero regression on dense `sm_86` (within ~0.1% on `tg256` and inside error bars on prefill).
+Note: `lfm3 1.7B` is dense and does not exercise `mul_mat_vec_q_moe` in `mmvq.cu`.
+
+### Jetson AGX Xavier (`sm_72`, CUDA 11.4, 30,991 MiB UMA)
+
+Pre-merge baselines measured on Xavier (`findings/` holds full reports). Warm multi-rep A/B has not
+yet been re-run on post-merge `d80b51aa` / `3828a387` (only a cold 1-rep smoke test passed on
+`d80b51aa`).
+
+| Model / Profile | Decode (tok/s) | Prefill (tok/s) | Key Notes / Report |
+| --- | ---: | ---: | --- |
+| **Cyber-Tiel-Coder-35B-A3B** (MTP n=6, TokenGate FA, `-bs`, `draft-vocab-32k`) | 43.08 - 43.97 (steady `tg_3s`: 47.5 - 48.4) | 2,025 - 2,070 (TokenGate, 4.79 s TTFT at 9.6k) | `-c 262144` `q8_0` KV fits w/ 4.4 GB free; acc 0.968 - 0.975, mlen 5.53 - 5.75. `findings/cyber-tiel-qwen35moe/` |
+| **Qwen4-35B-A3B** (`qwen4exp`, DFlash2, Vision, LoRA) | 40.65 - 42.6 math/code; 35.93 8k code; 43.42 dynamic tail | 366 - 394.92 | `Q4_K` MMVQ `nwarps=1` at M=2..4, fused `dflash2_conv`, 65536+1024 dynamic `vsub` tail. `findings/qwen4-35b-a3b/` |
+| **Huihui-Qwen4-35B-A3B** (`UD-Q4_K_M`, DFlash2, Vision, no TokenGate) | 31.46 seeded / 30.05 unseeded (T=0.25, NPRED=400; `gk_bio` peak 37.95) | 506.46 (`p2k_raw`), 501.05 (`c8k_raw`), 526.09 (`pn=1713`) | Commit `90fe32bd`. `PPL 7.0976`, Vision OK, ServerBench 299.22 gross tok/s (8.04 tok/J). Decode is ~42.5% dense/head `Q8_0` reads (2.40 GB read every step). `findings/qwen4-35b-a3b/2026-12-25-huihui-qwen4-overnight-optimization.md` |
+| **K2-Horizon 4B** | 30.6 | 771.7 | `findings/k2-horizon/` |
+| **zerank-2** (causal reranker) | n/a | 177.9 ms/doc | `findings/zerank-2/` |
+
+### Key Closed / Negative Results (do not re-test blindly)
+
+- **Intermediate `-ub` 33-63 with MTP drafter:** `-ub 48` gains +11% prefill but collapses MTP acceptance 0.96657 -> 0.57955 and decode -49%. Keep `-b 32 -ub 32` for MTP (`findings/cyber-tiel-qwen35moe/2026-11-05-prefill-ubatch-intermediate.md`).
+- **Logical batch `-b 2048 -ub 32` with MTP:** collapses acceptance 0.96657 -> 0.548 and decode -47.9%.
+- **Naive `Q4_0` KV cache on Cyber-Tiel:** collapses acceptance 0.975 -> 0.637 and speed -46%. Use `q8_0`.
+- **Requantized Cyber-Tiel without co-trained MTP:** acceptance drops to 0.64583 (plain decode 27.86 tok/s vs 23.35 with MTP).
+- **Single-order `< 2%` benchmarks on Xavier:** thermal/clock drift is ~0.7-1.1%. Use `NPRED=400`, 5+ reps, both orders (ABBA), and report draft acceptance alongside tok/s.
+- **Wide `-ub > 2048` prefill on Xavier:** compute buffer placement causes 32-72% variance across loads.
+- **Volta `qwen4exp` closed probes:** `v4/v6/v7` WMMA probes, `DFLASH2_VITERBI`, `ALGO8` split-K=4 (+397.8 ms), `tile_idx` on `<4,8>` (-717 ms), `gdn_single_volta_v64` (occ=1, 9.25 vs 8.46 ms).
+
+---
+
+## 5. Roadmap: Ternary (`PrismML` + `bitnet.cpp`) for `amd64` + CUDA
+
+Scope: **x86-64 CPU (`TL2` AVX2/AVX-512) + CUDA GPUs only.** No ARM CPU (`TL1`) support planned.
+
+- **Do NOT merge `PrismML-Eng/llama.cpp` (`prism` branch):** it is 508 commits ahead and 1,832
+  commits behind `ggml-org/llama.cpp` `master` (merge base `d854d98b`, 2026-10-25, pre-split
+  `common.cuh` / `ggml-cuda.cu`). Port selectively into modular headers.
+- **Phase 1 - CUDA `PTQ1_0` (smallest diff):** `GGML_TYPE_PTQ1_0 = 143` is already in `ggml.h` and
+  `ggml-cpu`. Port PrismML's `ggml/src/ggml-cuda/mmvq-ptq1_0.cuh` + minimal `mmvq.cu` / `convert.cu`
+  dispatch.
+- **Phase 2 - CUDA `PQ2_0` / `I2_S`:** Port `mmvq-pq2_0.cuh` and `mmq-pq2-j128.cuh` for PrismML
+  `PQ2_0` decode/prefill; add `I2_S` only if native Microsoft `bitnet.cpp` GGUFs are needed.
+- **Phase 3 - x86 CPU `TL2`:** Implement general-shape AVX2/AVX-512 LUT `vec_dot` kernels (and
+  `PTQ1_0 -> PQ2_0` repack) under `ggml/src/ggml-cpu/arch/x86/` (avoid `bitnet.cpp` per-model
+  codegen).
+- **Optional cleanup:** Guard `mul_mat_vec_q_moe`'s default `rpw=2` / `nw=2,4` in `mmvq.cu` behind
+  `is_volta` if an MoE A/B on `amd64` shows stock's defaults win.
+
+---
+
+## 6. Hardware Quirks (Jetson AGX Xavier `sm_72`)
+
+- CUDA **11.4 only**; `nvcc` rejects GCC >= 11 (use `g++-10.3.0` / `aarch64-linux-gnu-g++-10` and
+  keep `-Xcompiler=-isystem,...` flags; never override `CMAKE_CUDA_FLAGS` bare).
+- Keep `-DGGML_CUDA_NO_VMM=ON` and `-DGGML_CUDA_NO_PEER_COPY=ON`.
+- Carmel ARMv8.2 CPU lacks `dotprod`, `i8mm`, `sve`.
+- 30,991 MiB unified memory: stop competing `llama*.service` units before large runs; keep
+  `--cache-ram 0` for DFlash2 and `--load-mode none` for lazy PLE mmap.
+- Sequential LPDDR4x read ceiling: 109.7-112 GB/s. FP16 TC peak: 11.28 TFLOPS (ridge 102.5 FLOP/B);
+  FP32 CUDA peak: ~1.41 TFLOPS (ridge 12.8 FLOP/B).
+- Profiling requires `sudo` (`nsys` report name is `gpukernsum`; `ncu` has no `dram__` counters on
+  `gv11b`, read DRAM traffic as `lts__d_sectors_fill_sysmem.sum * 32`).
+- **Benchmarking discipline:** `NPRED=400`, ignore `one.sh` PP column (use `cache_prompt=false` for
+  prefill/TTFT), evaluate draft acceptance alongside tok/s, and follow ServerBench rejection
+  hierarchy (microbenchmarks can reject, only end-to-end scored runs accept).
