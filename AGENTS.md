@@ -62,7 +62,14 @@ replaces them follows.
 
 ## Build and Run
 
-Run the automated scripts:
+Cross-compile on the dedicated `minh-builder` host (Intel i7-13700, 24 threads, Ubuntu 24.04) once the toolchain and sysroot are installed, then copy `bin/` to the Xavier:
+
+```sh
+./build-best-amd64.sh
+rsync -av build-volta-amd64/bin/ xavier:/home/triph/juicer/momonga-llama.cpp/build-volta/bin/
+```
+
+Fallback on-device build and production launch scripts:
 
 ```sh
 ./build-best.sh

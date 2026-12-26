@@ -15,21 +15,11 @@ A Jetson AGX Xavier (**Volta `sm_72`, CUDA 11.4, 30 GB unified memory**) fork of
 
 ## Build Instructions
 
-### Option 1: Build directly on Jetson AGX Xavier (single command)
+### Option 1 (Preferred): Cross-compile on `minh-builder` (`amd64`, 24 threads, no GPU needed)
 
-```sh
-./build-best.sh
-```
+Primary builds run on the `minh-builder` Ubuntu 24.04 `x86_64` host (`~/llama-src`, `~/llama-build`, Intel Core i7-13700). Prerequisites on the build host: `cmake`, `ninja-build`, `gcc-10-aarch64-linux-gnu`, `g++-10-aarch64-linux-gnu` (or `g++-aarch64-linux-gnu` with the GCC compat wrapper), and CUDA 11.4 toolkit (`nvcc` 11.4).
 
-[build-best.sh](build-best.sh) configures and builds `llama-server`, `llama-cli`, `llama-quantize`, and `llama-tokengate` in `build-volta/`. To build additional tools (`llama-bench`, `llama-mtmd-cli`, `llama-completion`, `llama-perplexity`):
-
-```sh
-cmake --build build-volta -j$(nproc) --target llama-server llama-bench llama-mtmd-cli llama-completion llama-perplexity
-```
-
-### Option 2: Cross-compile on `amd64` without a GPU (single command)
-
-1. Sync the Xavier sysroot once onto the `amd64` build host (needs `nvcc` 11.4 + `g++-10-aarch64-linux-gnu`):
+1. Sync the Xavier sysroot once onto the `amd64` build host:
 
 ```sh
 rsync -aR xavier:/lib xavier:/usr/lib xavier:/usr/include xavier:/usr/local/cuda-11.4/include xavier:/usr/local/cuda-11.4/lib64 /opt/xavier-sysroot
@@ -40,6 +30,18 @@ rsync -aR xavier:/lib xavier:/usr/lib xavier:/usr/include xavier:/usr/local/cuda
 ```sh
 ./build-best-amd64.sh
 rsync -av build-volta-amd64/bin/ xavier:/home/triph/juicer/momonga-llama.cpp/build-volta/bin/
+```
+
+### Option 2: Build directly on Jetson AGX Xavier (fallback, slower)
+
+```sh
+./build-best.sh
+```
+
+[build-best.sh](build-best.sh) configures and builds `llama-server`, `llama-cli`, `llama-quantize`, and `llama-tokengate` in `build-volta/`. To build additional tools (`llama-bench`, `llama-mtmd-cli`, `llama-completion`, `llama-perplexity`):
+
+```sh
+cmake --build build-volta -j$(nproc) --target llama-server llama-bench llama-mtmd-cli llama-completion llama-perplexity
 ```
 
 ---
