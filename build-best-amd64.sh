@@ -79,9 +79,11 @@ set(CMAKE_CXX_COMPILER "$HOST_CXX")
 set(CMAKE_CUDA_HOST_COMPILER "$HOST_CXX")
 
 # Match Xavier Carmel ARMv8.2 baseline (no dotprod, i8mm, or sve)
-set(XAVIER_ARM_FLAGS "-mcpu=generic+crc+lse+fp16+rdma+crypto+nodotprod+noi8mm+nosve")
+set(XAVIER_ARM_FLAGS "-march=armv8.2-a+crc+crypto+fp16+rcpc+rdma+lse")
 set(CMAKE_C_FLAGS_INIT "\${XAVIER_ARM_FLAGS}")
 set(CMAKE_CXX_FLAGS_INIT "\${XAVIER_ARM_FLAGS}")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-Wl,-rpath-link,$CUDA_TARGET_ROOT/lib -Wl,-rpath-link,$CUDA_TARGET_ROOT/lib/stubs")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-Wl,-rpath-link,$CUDA_TARGET_ROOT/lib -Wl,-rpath-link,$CUDA_TARGET_ROOT/lib/stubs")
 
 set(CMAKE_FIND_ROOT_PATH "$SYSROOT" "$CUDA_TARGET_ROOT")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
@@ -90,9 +92,10 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 EOF
 
-CUDA_XCOMP="-Xcompiler=--sysroot=$SYSROOT,-Xcompiler=-mcpu=generic+crc+lse+fp16+rdma+crypto+nodotprod+noi8mm+nosve"
+CUDA_XCOMP="-I$CUDA_TARGET_ROOT/include -L$CUDA_TARGET_ROOT/lib -L$CUDA_TARGET_ROOT/lib/stubs -Xcompiler=--sysroot=$SYSROOT,-mcpu=generic+crc+lse+fp16+rdma+crypto+nodotprod+noi8mm+nosve"
 for inc_dir in \
     "$SYSROOT/usr/include/c++/10.3.0" \
+    "$SYSROOT/usr/include/c++/10.3.0/aarch64-momonga-linux" \
     "$SYSROOT/usr/include/c++/10.3.0/aarch64-poky-linux" \
     "$SYSROOT/usr/include/cuda-compat-workarounds"; do
     if [ -d "$inc_dir" ]; then
