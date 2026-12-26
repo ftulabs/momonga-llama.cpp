@@ -30,11 +30,14 @@ Upstream contribution rules in `ggml-org/llama.cpp` do not apply here. Follow th
     always defaults to `rpw=2`, `nw=2/4` (`blockIdx.z` token mapping) for `Q4_K`/`Q5_K`/`Q6_K`.
     Tunable via env vars `GGML_CUDA_MOE_RPW`, `GGML_CUDA_MOE_NWARPS`, and per-type overrides
     (`GGML_CUDA_MOE_Q4K_RPW`, etc.). Has not yet been A/B tested on an MoE model on `amd64` GPUs.
-- **Ternary support currently in repo:**
-  - `GGML_TYPE_PTQ1_0 = 143` (group 128 ternary) is **already present on CPU** (inherited from
-    upstream `b13719` in `ggml/include/ggml.h`, `ggml/src/ggml-cpu/quants.c`, `ggml/src/ggml-cpu/ops.cpp`),
-    along with upstream `TQ1_0` / `TQ2_0`.
-  - **Zero CUDA kernels** exist yet for `PTQ1_0` or `PQ2_0` in `ggml/src/ggml-cuda/`.
+- **Ternary support currently in repo (uncommitted working tree):**
+  - `GGML_TYPE_PQ2_0 = 142` (group 128 2-bit) and `GGML_TYPE_PTQ1_0 = 143` (group 128 ternary) are
+    wired end-to-end across core traits/loader, CUDA (`dequantize.cuh`, `vecdotq.cuh` `__byte_perm` +
+    `dp4a`, `convert.cu`, `getrows.cu`, `mmvq.cu`, `ggml-cuda.cu`), and x86 CPU (`arch/x86/quants.c`
+    AVX-512VBMI/VNNI + AVX2, `repack.cpp` / `arch/x86/repack.cpp` `block_pq2_0x4` and `PTQ1_0 -> PQ2_0`
+    `4x8` repack, plus opt-in `GGML_CPU_PQ2_TL2=1` Microsoft BitNet `TL2` `int8` canonical 3-trit LUT
+    packing at 116 B vs 136 B per 4x128 block).
+  - Full measurements and negative probes: `findings/ternary-bonsai-8b/2026-12-26-ternary-cpu-cuda.md`.
 
 ---
 
@@ -54,8 +57,8 @@ Upstream contribution rules in `ggml-org/llama.cpp` do not apply here. Follow th
    `findings/<model-architecture>/YYYY-MM-DD-<topic>.md` only when worth archiving.
 7. **Experiment hooks stay off / upstream-default** unless verified (`GGML_CUDA_MOE_RPB`,
    `GGML_CUDA_MMID_MAX_BATCH`, `GGML_CUDA_SMALLK`, `GGML_CUDA_OP_TIME`, `GGML_CUDA_VOLTA_CUBLAS_ALGOS`,
-   `GGML_CUDA_MOE_RPW`, `GGML_CUDA_MOE_NWARPS`). Never benchmark tok/s with `GGML_CUDA_OP_TIME` set
-   (disables CUDA graphs).
+   `GGML_CUDA_MOE_RPW`, `GGML_CUDA_MOE_NWARPS`, `GGML_CPU_PQ2_TL2`). Never benchmark tok/s with
+   `GGML_CUDA_OP_TIME` set (disables CUDA graphs).
 8. **No private tailnet IPs, passwords, or keys** in this repository.
 
 ---
@@ -115,6 +118,29 @@ Hardware: RTX 3050 Laptop GPU (`sm_86`, 3,790 MiB VRAM), CUDA 13.5, `lfm3 1.7B Q
 Result: zero regression on dense `sm_86` (within ~0.1% on `tg256` and inside error bars on prefill).
 Note: `lfm3 1.7B` is dense and does not exercise `mul_mat_vec_q_moe` in `mmvq.cu`.
 
+### Ternary-Bonsai-8B (`PQ2_0`, 2.03 GiB, `qwen3 8B`, 2026-12-26)
+
+Hardware: i5-11400H (6C/12T, AVX-512VBMI/VNNI, 18.69 GB/s peak DRAM read in `bw2.c` at 2 threads,
+16.06 GB/s at 6 threads; 4,796.8 GOP/s pure `vpdpbusd` zmm peak at 6 threads) and RTX 3050 Laptop
+(`sm_86`, 3,790 MiB VRAM). Full report: `findings/ternary-bonsai-8b/2026-12-26-ternary-cpu-cuda.md`.
+
+| Config | `pp128` (tok/s) | `pp512` (tok/s) | `tg` (tok/s) |
+| --- | ---: | ---: | ---: |
+| Pure CPU baseline (scalar C, `-t 6`) | ~1.7 (`llama-cli`) | n/a | 1.87 +/- 0.01 (`tg32`) |
+| Pure CPU `PQ2_0x4` initial (`fp32/k`, `-t 6`) | 44.08 +/- 0.66 | 41.88 +/- 0.99 | 8.70 +/- 0.49 (`tg64`) |
+| Pure CPU `PQ2_0x4` + shared `q64p` L1-tiled GEMM (`-t 6`) | **83.79 +/- 3.21** | **79.50 +/- 0.93** | **10.16 +/- 0.13 (`tg64`)** |
+| Pure CPU `BitNet TL2 v2` (`GGML_CPU_PQ2_TL2=1`, `vpdpbusd` unpack, `-t 6`) | 69.51 +/- 0.32 | n/a | 10.24 +/- 0.09 (`tg64`) |
+| Pure CPU `Bonsai-1.7B-Q1_0` draft (`Q1_0_4x8` AVX-512, `-t 6`) | 220.68 +/- 5.83 | n/a | 65.90 +/- 3.44 (`tg64`) |
+| CUDA (`-ngl 99`, RTX 3050 Laptop) | 520.89 +/- 5.25 | n/a | 80.28 +/- 0.10 (`tg64`) |
+
+Non-coding `llama-server` speculative decode (`T=0.25`, `n_predict=256`, `cache_prompt=false`,
+`Ternary-Bonsai-8B-PQ2_0` + `Bonsai-1.7B-Q1_0`, `--spec-type draft-simple --spec-draft-n-max 4`,
+single-pass `q64p` verify for `mb=2..8`):
+
+- `plain_8b`: mean **9.84 tok/s** (`pp=61.7 t/s`); `essay` 9.52, `travel` 10.00, `science` 9.89, `story` 9.94.
+- `q1_0_n4` (full vocab): mean **16.45 tok/s** (**+67.2%**, `acc=717/1196=0.599`); `essay` 15.27 (0.559), `travel` **18.93** (0.746), `science` **18.15** (0.693), `story` 13.44 (0.459).
+- `q1_0_n4_v64k` (`0..65535` draft vocab): mean 15.96 tok/s (worse acceptance on `science`/`essay`).
+
 ### Jetson AGX Xavier (`sm_72`, CUDA 11.4, 30,991 MiB UMA)
 
 Pre-merge baselines measured on Xavier (`findings/` holds full reports). Warm multi-rep A/B has not
@@ -148,14 +174,13 @@ Scope: **x86-64 CPU (`TL2` AVX2/AVX-512) + CUDA GPUs only.** No ARM CPU (`TL1`) 
 - **Do NOT merge `PrismML-Eng/llama.cpp` (`prism` branch):** it is 508 commits ahead and 1,832
   commits behind `ggml-org/llama.cpp` `master` (merge base `d854d98b`, 2026-10-25, pre-split
   `common.cuh` / `ggml-cuda.cu`). Port selectively into modular headers.
-- **Phase 1 - CUDA `PTQ1_0` (smallest diff):** `GGML_TYPE_PTQ1_0 = 143` is already in `ggml.h` and
-  `ggml-cpu`. Port PrismML's `ggml/src/ggml-cuda/mmvq-ptq1_0.cuh` + minimal `mmvq.cu` / `convert.cu`
-  dispatch.
-- **Phase 2 - CUDA `PQ2_0` / `I2_S`:** Port `mmvq-pq2_0.cuh` and `mmq-pq2-j128.cuh` for PrismML
-  `PQ2_0` decode/prefill; add `I2_S` only if native Microsoft `bitnet.cpp` GGUFs are needed.
-- **Phase 3 - x86 CPU `TL2`:** Implement general-shape AVX2/AVX-512 LUT `vec_dot` kernels (and
-  `PTQ1_0 -> PQ2_0` repack) under `ggml/src/ggml-cpu/arch/x86/` (avoid `bitnet.cpp` per-model
-  codegen).
+- **Phase 1 - CUDA `PTQ1_0`:** Done (self-contained `dequantize.cuh`, `vecdotq.cuh` `__byte_perm` +
+  `dp4a`, `convert.cu`, `getrows.cu`, `mmvq.cu`, `ggml-cuda.cu`). Pending runtime test with a `PTQ1_0` GGUF.
+- **Phase 2 - CUDA `PQ2_0` / `I2_S`:** `PQ2_0` done and verified (`80.28 tok/s` `tg64` on RTX 3050 Laptop).
+  Add `I2_S` only if native Microsoft `bitnet.cpp` GGUFs are needed.
+- **Phase 3 - x86 CPU `TL2`:** `PQ2_0` AVX-512VBMI/VNNI `4x8` repack + opt-in `GGML_CPU_PQ2_TL2=1`
+  (`int8` canonical 3-trit LUT, 116 B vs 136 B) implemented and verified (`tg64` +8.0% vs `PQ2_0x4`).
+  Next: speed up `TL2` prefill (`pp128` 16.93 vs 44.24 tok/s) before making `TL2` default.
 - **Optional cleanup:** Guard `mul_mat_vec_q_moe`'s default `rpw=2` / `nw=2,4` in `mmvq.cu` behind
   `is_volta` if an MoE A/B on `amd64` shows stock's defaults win.
 
