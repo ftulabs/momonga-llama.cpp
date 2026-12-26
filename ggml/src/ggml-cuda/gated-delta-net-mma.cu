@@ -9,7 +9,7 @@
 #include <climits>
 #include <mutex>
 #include <type_traits>
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_TURING
 #include <mma.h>
 #endif
 
@@ -468,7 +468,7 @@ template <int C, int V> struct alignas(128) shared_volta {
 };
 static_assert(sizeof(shared_volta<32, 32>) <= 49152, "shared_volta<32, 32> must fit 2 blocks in 96KB Volta SMEM");
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_TURING
 template <int K, bool TA = false, bool TB = false, int AR, int AC, int BR, int BC>
 __device__ __forceinline__ void product_v_acc(
         nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> & c,
@@ -497,7 +497,7 @@ __device__ __forceinline__ void product_v_acc(
 
 template <typename T, int C, int V>
 static __global__ __launch_bounds__(256, 2) void gdn_single_volta(ggml_cuda_gdn_mma_args<T> a) {
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_TURING
     using namespace nvcuda;
     static_assert(C == 32 && V == 32 && D == 128, "Volta GDN WMMA requires C=32, V=32, D=128");
     extern __shared__ __align__(128) unsigned char bytes[];

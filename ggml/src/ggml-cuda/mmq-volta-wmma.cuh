@@ -5,7 +5,7 @@
 #include "mmid.cuh"
 #include "mmid-volta.cuh"
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_TURING
 #include <mma.h>
 #endif
 
@@ -324,7 +324,7 @@ mul_mat_id_volta_wmma_kernel(
         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         dst_t * __restrict__ dst,
         int64_t N, int64_t K, int64_t s01, int64_t s02, int64_t s1_dst) {
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_TURING
     using namespace nvcuda;
     static_assert(J_TOK == 64, "J_TOK must be 64");
     constexpr int BN_OUT = 128;
@@ -746,7 +746,7 @@ mul_mat_id_volta_wmma_glu_kernel(
         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         float * __restrict__ dst,
         int64_t N, int64_t K, int64_t s01, int64_t s02, int64_t s1_dst) {
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_TURING
     using namespace nvcuda;
     static_assert(J_TOK == 64, "J_TOK must be 64");
     constexpr int BN = 64;

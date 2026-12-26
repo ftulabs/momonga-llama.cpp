@@ -408,8 +408,9 @@ void ggml_cuda_dsv4_hc_gemm_f16(
         const char * e = getenv("GGML_CUDA_VOLTA_CUBLAS_ALGOS");
         return e == nullptr || atoi(e) != 0;
     }();
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
     cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
-    if (volta_algos) {
+    if (volta_algos && cc >= GGML_CUDA_CC_VOLTA && cc < GGML_CUDA_CC_TURING) {
         if (is_hc_up) {
             if ((N % 8) == 0) {
                 algo = (N >= 512) ? CUBLAS_GEMM_ALGO4_TENSOR_OP : CUBLAS_GEMM_ALGO3_TENSOR_OP;
