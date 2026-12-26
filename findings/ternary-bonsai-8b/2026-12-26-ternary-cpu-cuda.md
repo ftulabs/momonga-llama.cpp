@@ -127,4 +127,18 @@ Target: `Ternary-Bonsai-8B-PQ2_0.gguf`. Draft: `Bonsai-1.7B-Q1_0.gguf` (`--spec-
 - `PTQ1_r4` 5-trits/byte (`112 B` vs `136 B`, `-17.6%` DRAM, 243-state roundtrip `errs=0`) standalone streaming (`1/4` model, 6T):
   - `mb=1` decode: **`22.17 ms` (`11.28 t/s`, +20.9% vs `PQ2_0x4` `26.78 ms` / `9.33 t/s`)**.
   - `mb=5` verify: `35.69 ms` (`19.63 t/s` est) vs `PQ2_0x4` **`27.15 ms` (`23.61 t/s` est)** — `10x` `ptq1_mul_u8` is compute-bound on `mb=5`.
-- Practical ceiling check: `Bonsai-1.7B-Q1_0` (`242 MB`) measured `15.17 ms/tok` (`65.90 t/s`) vs `15.07 ms/tok` 6-thread DRAM ceiling (`16.06 GB/s`, `99.3%`). `PQ2_0x4` `mb=5` verify in isolation is `108.6 ms` (98.6% DRAM-bound). Crossing 20 t/s mean decode on all non-coding prompts requires either a smaller/faster parallel drafter (e.g. a Qwen3-8B DFlash drafter fine-tuned on Bonsai-8B) or higher DRAM bandwidth.
+### Speculative Decode Thread Sweep (`Bonsai-1.7B-Q1_0`, `n_max=4`, `T=0.25`, `n_predict=256`)
+
+| Config | Mean `pp` (t/s) | Mean `tg` (t/s) | `essay` | `travel` | `science` | `story` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `t2_td2_tb6` | 48.7 | 13.46 | 12.20 | 15.36 | 15.10 | 11.18 |
+| `t3_td2_tb6` | 50.7 | 13.45 | 12.39 | 15.61 | 14.66 | 11.14 |
+| `t4_td2_tb6` | 50.0 | 13.65 | 12.70 | 15.59 | 15.04 | 11.27 |
+| `t4_td4_tb6` | 47.9 | 15.89 | 14.79 | 18.39 | 17.31 | 13.08 |
+| `t6_td2_tb6` | 46.4 | 13.41 | 12.55 | 15.82 | 14.39 | 10.90 |
+| `t6_td4_tb6` | 50.2 | 15.85 | 14.81 | 18.20 | 17.35 | 13.03 |
+| **`t6_td6_tb6` (best)** | **48.4** | **16.45** | **15.27** | **18.93** | **18.15** | **13.44** |
+
+### Practical Ceiling Check
+
+- `Bonsai-1.7B-Q1_0` (`242 MB`) measured `15.17 ms/tok` (`65.90 t/s`) vs `15.07 ms/tok` 6-thread DRAM ceiling (`16.06 GB/s`, `99.3%`). `PQ2_0x4` `mb=5` verify in isolation is `108.6 ms` (98.6% DRAM-bound). Crossing 20 t/s mean decode on all non-coding prompts requires either a smaller/faster parallel drafter (e.g. a Qwen3-8B DFlash drafter fine-tuned on Bonsai-8B) or higher DRAM bandwidth.
