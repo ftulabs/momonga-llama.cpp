@@ -57,7 +57,7 @@ Upstream contribution rules in `ggml-org/llama.cpp` do not apply here. Follow th
    `findings/<model-architecture>/YYYY-MM-DD-<topic>.md` only when worth archiving.
 7. **Experiment hooks stay off / upstream-default** unless verified (`GGML_CUDA_MOE_RPB`,
    `GGML_CUDA_MMID_MAX_BATCH`, `GGML_CUDA_SMALLK`, `GGML_CUDA_OP_TIME`, `GGML_CUDA_VOLTA_CUBLAS_ALGOS`,
-   `GGML_CUDA_MOE_RPW`, `GGML_CUDA_MOE_NWARPS`, `GGML_CPU_PQ2_TL2`). Never benchmark tok/s with
+   `GGML_CUDA_MOE_RPW`, `GGML_CUDA_MOE_NWARPS`, `GGML_CPU_PQ2_TL2`, `GGML_CPU_PQ2_I32_GRP`). Never benchmark tok/s with
    `GGML_CUDA_OP_TIME` set (disables CUDA graphs).
 8. **No private tailnet IPs, passwords, or keys** in this repository.
 
@@ -129,6 +129,7 @@ Hardware: i5-11400H (6C/12T, AVX-512VBMI/VNNI, 18.69 GB/s peak DRAM read in `bw2
 | Pure CPU baseline (scalar C, `-t 6`) | ~1.7 (`llama-cli`) | n/a | 1.87 +/- 0.01 (`tg32`) |
 | Pure CPU `PQ2_0x4` initial (`fp32/k`, `-t 6`) | 44.08 +/- 0.66 | 41.88 +/- 0.99 | 8.70 +/- 0.49 (`tg64`) |
 | Pure CPU `PQ2_0x4` + shared `q64p` L1-tiled GEMM (`-t 6`) | **83.79 +/- 3.21** | **79.50 +/- 0.93** | **10.16 +/- 0.13 (`tg64`)** |
+| Pure CPU `PQ2_0x4` + `KC=32` `uint8`-scaled `i32` (`GGML_CPU_PQ2_I32_GRP=1`, `-t 6`) | **100.58 +/- 0.26** | **97.47 +/- 0.82** | **10.26 +/- 0.17 (`tg64`)** |
 | Pure CPU `BitNet TL2 v2` (`GGML_CPU_PQ2_TL2=1`, `vpdpbusd` unpack, `-t 6`) | 69.51 +/- 0.32 | n/a | 10.24 +/- 0.09 (`tg64`) |
 | Pure CPU `Bonsai-1.7B-Q1_0` draft (`Q1_0_4x8` AVX-512, `-t 6`) | 220.68 +/- 5.83 | n/a | 65.90 +/- 3.44 (`tg64`) |
 | CUDA (`-ngl 99`, RTX 3050 Laptop) | 520.89 +/- 5.25 | n/a | 80.28 +/- 0.10 (`tg64`) |

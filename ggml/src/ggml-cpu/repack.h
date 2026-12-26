@@ -192,6 +192,11 @@ void ggml_pq2_0_quant_act_q64p(const float * GGML_RESTRICT src1, int64_t ne10, i
 void ggml_pq2_0_gemm_q64p(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
                           const int8_t * GGML_RESTRICT q64p, const float * GGML_RESTRICT dp, const float * GGML_RESTRICT sp,
                           int mb, int nc);
+void ggml_pq2_0_quant_act_i32(const float * GGML_RESTRICT src1, int64_t ne10, int64_t nb11_f, int64_t mb, int ith, int nth,
+                              int8_t * GGML_RESTRICT q64p, float * GGML_RESTRICT d1_grp, int32_t * GGML_RESTRICT sa_blk);
+void ggml_pq2_0_gemm_i32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
+                         const int8_t * GGML_RESTRICT q64p, const float * GGML_RESTRICT d1_grp, const int32_t * GGML_RESTRICT sa_blk,
+                         int mb, int nc);
 void ggml_gemm_tl2_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_tl2_quant_act(const float * GGML_RESTRICT src1, int64_t ne10, int64_t nb11_f, int64_t mb, int ith, int nth, void * GGML_RESTRICT act_buf);
 void ggml_tl2_gemm_act(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT act_buf, int mb, int nc);

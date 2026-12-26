@@ -106,4 +106,25 @@ Target: `Ternary-Bonsai-8B-PQ2_0.gguf`. Draft: `Bonsai-1.7B-Q1_0.gguf` (`--spec-
 
 - `output.weight` (`n_vocab = 151669`, not divisible by 4) stays in `CPU_Mapped` (157 MiB) and uses `ggml_vec_dot_pq2_0_q8_0` instead of `CPU_REPACK`.
 - `PTQ1_0` kernels compile and are wired up on CPU and CUDA, but no local `PTQ1_0` GGUF was available for runtime verification.
-- Reached `83.79 tok/s` `pp128` (vs 100 target) and `18.93 tok/s` peak / `16.45 tok/s` mean non-coding `T=0.25` decode (vs 20 target); closing the last ~15% requires either a SIMD `TL2` unpack for `mb=2..8` verify or a smaller/faster parallel drafter (e.g. a fine-tuned Qwen3-8B DFlash drafter on Bonsai-8B hidden states).
+
+## 8. `KC=32` `uint8`-Scaled Pure `int32` Prefill & `PTQ1_r4` Probe (2026-12-26)
+
+### `GGML_CPU_PQ2_I32_GRP=1` (opt-in, folds `d0` into `uint8` weights `{0, m_l, 2*m_l}`)
+
+- Sampled accuracy on real `Ternary-Bonsai-8B` weights (`KC=32`): `blk.0.ffn_gate.weight` rel RMSE `1.366%`, `blk.20.attn_output.weight` `1.406%`, `blk.10.ffn_down.weight` `2.855%` (coherent prose verified on `llama-server` T=0.25 essay prompt).
+- Standalone `bench_pq2_i32.cpp` (`M=128, N=12288, K=4096`, 6T): `pure_i32_grp T=4 RX=2 KC=16` **2,083.5 GOP/s** (`150.0 t/s` est pp), `pure_i32_allk T=4 RX=2` **2,582.1 GOP/s** (`185.9 t/s` est pp).
+- End-to-end `llama-bench` (`CUDA_VISIBLE_DEVICES=""`, `-t 6`, `r=3`):
+  - `KC=16`: `pp128 = 83.38 +/- 6.25 t/s`, `pp512 = 82.04 +/- 0.16 t/s`, `tg64 = 10.26 +/- 0.12 t/s`.
+  - **`KC=32` + vectorized `bsum`**: **`pp128 = 100.58 +/- 0.26 t/s` (+128.2% vs 44.08 baseline)**, **`pp512 = 97.47 +/- 0.82 t/s` (+132.7% vs 41.88)**, `tg64 = 10.26 +/- 0.17 t/s`.
+
+### Draft Vocab & `PTQ1_r4` Probes (Closed)
+
+- ASCII/English draft vocab (`draft_vocab_en32k.json`, `draft_vocab_en48k.json` from Qwen3 tokenizer, 94,510 pure ASCII tokens out of 151,669) with `GGML_CPU_PQ2_I32_GRP=1`, `n_max=4`, `T=0.25`, `n_predict=256`:
+  - `q1_0_n4_i32` (full vocab): mean `15.53 t/s` (`science` peak **18.87 t/s**, `acc=0.742`).
+  - `q1_0_n4_en32k`: mean `14.95 t/s` (hurt acceptance across all 4 prompts).
+  - `q1_0_n4_en48k`: mean `15.05 t/s` (hurt acceptance across all 4 prompts).
+  - Conclusion: keep full 151k vocab for `Bonsai-1.7B-Q1_0` drafting.
+- `PTQ1_r4` 5-trits/byte (`112 B` vs `136 B`, `-17.6%` DRAM, 243-state roundtrip `errs=0`) standalone streaming (`1/4` model, 6T):
+  - `mb=1` decode: **`22.17 ms` (`11.28 t/s`, +20.9% vs `PQ2_0x4` `26.78 ms` / `9.33 t/s`)**.
+  - `mb=5` verify: `35.69 ms` (`19.63 t/s` est) vs `PQ2_0x4` **`27.15 ms` (`23.61 t/s` est)** — `10x` `ptq1_mul_u8` is compute-bound on `mb=5`.
+- Practical ceiling check: `Bonsai-1.7B-Q1_0` (`242 MB`) measured `15.17 ms/tok` (`65.90 t/s`) vs `15.07 ms/tok` 6-thread DRAM ceiling (`16.06 GB/s`, `99.3%`). `PQ2_0x4` `mb=5` verify in isolation is `108.6 ms` (98.6% DRAM-bound). Crossing 20 t/s mean decode on all non-coding prompts requires either a smaller/faster parallel drafter (e.g. a Qwen3-8B DFlash drafter fine-tuned on Bonsai-8B) or higher DRAM bandwidth.

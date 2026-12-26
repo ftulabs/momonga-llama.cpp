@@ -5051,22 +5051,33 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
                 const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
                 const ggml_from_float_t from_float = ggml_get_type_traits_cpu(PARAM_TYPE)->from_float;
+                static const bool use_i32_grp = [] {
+                    const char * e = getenv("GGML_CPU_PQ2_I32_GRP");
+                    return e != nullptr && atoi(e) != 0;
+                }();
+                const bool do_i32 = use_i32_grp && !use_tl2 && ne11 >= 16;
 
                 for (int64_t y0 = 0; y0 < nrow_aligned; y0 += tile_cap) {
                     const int64_t mb = MIN(nrow_aligned - y0, tile_cap);
-                    ggml_pq2_0_quant_act_q64p((const float *) ((const char *) src1->data + y0 * nb11),
-                                              ne10, nb11 / sizeof(float), mb, ith, nth, q64p, dp, sp);
+                    if (do_i32) {
+                        ggml_pq2_0_quant_act_i32((const float *) ((const char *) src1->data + y0 * nb11),
+                                                 ne10, nb11 / sizeof(float), mb, ith, nth, q64p, dp, (int32_t *) sp);
+                    } else {
+                        ggml_pq2_0_quant_act_q64p((const float *) ((const char *) src1->data + y0 * nb11),
+                                                  ne10, nb11 / sizeof(float), mb, ith, nth, q64p, dp, sp);
+                    }
                     if (ith == 0) {
                         ggml_threadpool_chunk_set(params->threadpool, nth);
                     }
                     ggml_barrier(params->threadpool);
 
+                    const int64_t align_cols = do_i32 ? 8 : NB_COLS;
                     int current_chunk = ith;
                     while (current_chunk < nchunk0) {
                         int64_t src0_start = dr0 * current_chunk;
                         int64_t src0_end   = MIN(src0_start + dr0, nr0);
-                        src0_start = (src0_start % NB_COLS) ? src0_start + NB_COLS - (src0_start % NB_COLS) : src0_start;
-                        src0_end   = (src0_end % NB_COLS) ? src0_end + NB_COLS - (src0_end % NB_COLS) : src0_end;
+                        src0_start = (src0_start % align_cols) ? src0_start + align_cols - (src0_start % align_cols) : src0_start;
+                        src0_end   = (src0_end % align_cols) ? src0_end + align_cols - (src0_end % align_cols) : src0_end;
                         src0_end   = MIN(src0_end, ne01);
                         if (src0_start < src0_end) {
                             const size_t src0_row_off = use_tl2
@@ -5074,10 +5085,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                                 : (size_t) src0_start * nb01;
                             const char * src0_ptr = (const char *) src0->data + src0_row_off;
                             float * dst_ptr = (float *) ((char *) dst->data + y0 * nb1) + src0_start;
-                            if (use_tl2) {
-                                ggml_tl2_gemm_q64p(ne00, dst_ptr, nb1 / nb0, src0_ptr, q64p, dp, sp, (int) mb, (int) (src0_end - src0_start));
+                            const int nc_chunk = (int) (src0_end - src0_start);
+                            if (do_i32) {
+                                ggml_pq2_0_gemm_i32(ne00, dst_ptr, nb1 / nb0, src0_ptr, q64p, dp, (const int32_t *) sp, (int) mb, nc_chunk);
+                            } else if (use_tl2) {
+                                ggml_tl2_gemm_q64p(ne00, dst_ptr, nb1 / nb0, src0_ptr, q64p, dp, sp, (int) mb, nc_chunk);
                             } else {
-                                ggml_pq2_0_gemm_q64p(ne00, dst_ptr, nb1 / nb0, src0_ptr, q64p, dp, sp, (int) mb, (int) (src0_end - src0_start));
+                                ggml_pq2_0_gemm_q64p(ne00, dst_ptr, nb1 / nb0, src0_ptr, q64p, dp, sp, (int) mb, nc_chunk);
                             }
                         }
                         current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
