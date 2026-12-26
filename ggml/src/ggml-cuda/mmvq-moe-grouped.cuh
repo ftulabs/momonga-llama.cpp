@@ -1,3 +1,4 @@
+#include "common-math.cuh"
 #pragma once
 
 // Unique-expert grouped MoE MMVQ for NVIDIA Volta (sm_70..72).

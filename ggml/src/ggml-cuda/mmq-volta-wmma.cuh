@@ -1,3 +1,4 @@
+#include "common-arch.cuh"
 #pragma once
 
 #include "common.cuh"

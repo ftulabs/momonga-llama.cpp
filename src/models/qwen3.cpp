@@ -112,7 +112,9 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
 
-    auto * inp_attn = build_attn_inp_kv();
+    const bool has_swa = hparams.is_swa_any();
+    llm_graph_input_attn_kv      * inp_attn      = has_swa ? nullptr : build_attn_inp_kv();
+    llm_graph_input_attn_kv_iswa * inp_attn_iswa = has_swa ? build_attn_inp_kv_iswa() : nullptr;
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
