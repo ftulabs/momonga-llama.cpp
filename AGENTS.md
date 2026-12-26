@@ -62,10 +62,10 @@ replaces them follows.
 
 ## Build and Run
 
-Cross-compile on the dedicated `minh-builder` host (Intel i7-13700, 24 threads, Ubuntu 24.04) once the toolchain and sysroot are installed, then copy `bin/` to the Xavier:
+Cross-compile on the dedicated `minh-builder` host (Intel i7-13700, 15 GiB RAM, Ubuntu 24.04) while iterating and testing, then ship `bin/` to the Xavier. Always pass `JOBS=12` (`-j12`) on `minh-builder` so parallel CUDA/C++ compiles stay within 15 GiB RAM. Once an optimization is complete, run one final on-device build (`./build-best.sh`) on the Xavier to confirm:
 
 ```sh
-./build-best-amd64.sh
+JOBS=12 ./build-best-amd64.sh
 rsync -av build-volta-amd64/bin/ xavier:/home/triph/juicer/momonga-llama.cpp/build-volta/bin/
 ```
 
