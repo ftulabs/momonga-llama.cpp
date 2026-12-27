@@ -100,8 +100,20 @@ Key discovery: `block_q8_Kx4` only activates the AVX-VNNI `gemm_*_8x8_q8_K` path
 | **`v7`** | **`Q4_0`** | **DFlash2 `d2t98k-Q4_0`** | **3 (`M=4`)** | **25.06-26.08** | **28.45-29.65** | **21.67-22.51** | **155.84-185.00** | **184.3-218.7** | **537/1228 (43.7%)** |
 | **`v7`** | **`Q4_0`** | **DFlash2 `d2t98k-Q4_0`** | **7 (`M=8`)** | 23.34 | **29.52** (`31.09` `gk1`) | 17.16 | 167.52 | 205.2 | 573/2577 (22.2%) |
 
+## Coding Prompts (`v7` `Q4_0`, `temp=0.25`, `n_predict=200`, `cache_prompt=false`)
+
+Prompts: `code1` (Python LRU cache with OrderedDict), `code2` (C++17 binary search returning `std::optional<size_t>`), `code3` (SQL CTE + window function top-3 per department).
+
+| Arm | `code1` (t/s) | `code2` (t/s) | `code3` (t/s) | `AVG tg` (t/s) | `pp` (t/s) | `ttft` (ms) | Acceptance |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `q40_plain` | 15.36 | 15.41 | 15.41 | 15.39 | 187.78 | 220.4 | - |
+| `q40_df2_n3` (`M=4`) | 36.88 | 31.53 | 36.63 | 35.01 (2.27x) | 179.02 | 232.8 | 412/552 (74.6%) |
+| `q40_df2_n7` (`M=8`) | **40.82** | **32.52** | **43.16** | **38.83 (2.52x)** | 165.35 | 253.4 | 470/874 (53.8%) |
+
 ## Notes
 
+- Going forward, standard benchmark suite covers 4 categories: general knowledge, RAG, creative writing, and coding.
+- Use `--spec-draft-n-max 7` for coding/predictable structured text (`38.83 t/s` coding avg, `29.52 t/s` GK avg) and `--spec-draft-n-max 3` for creative writing / mixed chat (`25.06-26.08 t/s` GK+CW avg).
 - Trimmed draft vocab (`d2t98k-Q4_0`) beats full-vocab `Q4_0-mix` by +7.3% at identical acceptance (39.3% vs 39.4%).
 - `DFLASH2_DRAFT_TEMP` (`0.10/0.50/1.00`) showed identical `537/1228` acceptance counts across all values on `v7 Q4_0` (first cold-turbo run hit 26.08 t/s vs 25.07-25.08 warm).
 - Hybrid `8P+8E` (`-t 16`) improved from 154.59 to 170.92 t/s with `v5`, but remained below 8 P-cores (226 t/s) across `GGML_CPU_REPACK_CHUNK_SCALE=4/16/32`.
