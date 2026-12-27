@@ -110,6 +110,47 @@ Prompts: `code1` (Python LRU cache with OrderedDict), `code2` (C++17 binary sear
 | `q40_df2_n3` (`M=4`) | 36.88 | 31.53 | 36.63 | 35.01 (2.27x) | 179.02 | 232.8 | 412/552 (74.6%) |
 | `q40_df2_n7` (`M=8`) | **40.82** | **32.52** | **43.16** | **38.83 (2.52x)** | 165.35 | 253.4 | 470/874 (53.8%) |
 
+## 8 vs 16 P-Core Threads A/B (`llama-bench-v7`, `-r 3`, `b=2048`)
+
+Comparing 8 physical P-cores (`taskset -c 0,2,4,6,8,10,12,14 -t 8`) vs 16 HT threads (`taskset -c 0-15 -t 16`), `OMP_WAIT_POLICY=ACTIVE`.
+
+| Model | Pinning | Threads | `ub` | `pp512` (t/s) | `pp2048` (t/s) | `tg64` (t/s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `Q4_K_M` | `0,2,4,6,8,10,12,14` | 8 | 512 | **226.18 +/- 0.51** | 172.27 +/- 3.94 | **13.95 +/- 0.07** |
+| `Q4_K_M` | `0-15` (HT) | 16 | 512 | 181.21 +/- 1.35 | 174.69 +/- 0.83 | 13.91 +/- 0.02 |
+| `Q4_K_M` | `0-15` (HT) | 16 | 256 | 182.15 +/- 1.09 | **176.68 +/- 0.67** | 13.88 +/- 0.10 |
+| `Q4_0` | `0,2,4,6,8,10,12,14` | 8 | 512 | 185.97 +/- 0.95 | 177.82 +/- 0.44 | **15.41 +/- 0.04** |
+| `Q4_0` | `0-15` (HT) | 16 | 512 | 185.28 +/- 0.60 | 178.00 +/- 0.57 | 14.94 +/- 0.07 |
+| `Q4_0` | `0-15` (HT) | 16 | 256 | **186.44 +/- 0.28** | **180.00 +/- 0.45** | 14.91 +/- 0.04 |
+
+Result: 8 physical P-cores beat 16 HT threads by +24.8% on `Q4_K_M` `pp512` and +3.1% on `Q4_0` `tg64`, while `t16` is flat or +1-2.6% on `pp2048`.
+
+## Concurrent `-np 4` Batching A/B (4-Category Suite, `v7`)
+
+All 4 categories sent concurrently (`gk` 33 tok, `rag` 214 tok, `cw` 42 tok, `code` 43 tok; `pp_tot=332`, `n_predict=160`, `temp=0.25`, `seed=42`, `cache_prompt=false`, `-c 8192 --kv-unified --cont-batching --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 --cache-ram 0 -b 2048 -ub 512`, `OMP_WAIT_POLICY=ACTIVE`). 1 warmup + 1 measured burst per arm.
+
+| Arm | `agg_e2e` (t/s) | `avg_tg` (t/s) | `avg_ttft` (ms) | `wall` (s) | `pred_tot` | Acceptance |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `Q4_K_M` `t8` plain | 39.23 | 10.47 | 1060.7 | 16.31 | 640 | - |
+| `Q4_K_M` `t16` plain | 38.95 | 10.37 | 1024.8 | 16.43 | 640 | - |
+| `Q4_K_M` `t8` MTP `n_max=3` | 41.61 | 13.69 | 1149.5 | 15.38 | 640 | 388/730 (53.2%) |
+| `Q4_K_M` `t8` DFlash2 `d2t98k-Q4_0` `n_max=3` | **43.53** | **14.24** | 1497.5 | **14.70** | 640 | 385/741 (52.0%) |
+| `Q4_0` `t8` plain | 39.58 | 10.97 | 1023.3 | 15.62 | 618 | - |
+| `Q4_0` `t8` MTP `n_max=3` | 42.72 | 14.32 | 1054.4 | 14.47 | 618 | 373/717 (52.0%) |
+| **`Q4_0` `t8` DFlash2 `d2t98k-Q4_0` `n_max=3`** | **44.88** | **14.60** | 1318.3 | **14.26** | 640 | **386/739 (52.2%)** |
+
+Per-category `tg` (t/s) on best `-np 4` arms:
+- `Q4_K_M` `t8` MTP `n_max=3`: `gk=11.04`, `rag=16.76` (74.7% acc), `cw=10.64`, `code=16.34` (73.0% acc)
+- `Q4_K_M` `t8` DFlash2 `n_max=3`: `gk=11.96`, `rag=15.52` (68.8% acc), `cw=12.05`, `code=17.44` (75.9% acc)
+- `Q4_0` `t8` MTP `n_max=3`: `gk=11.46`, `rag=18.14` (75.9% acc), `cw=11.31`, `code=16.39` (67.5% acc)
+- `Q4_0` `t8` DFlash2 `n_max=3`: `gk=12.64`, `rag=17.32` (74.7% acc), `cw=12.71`, `code=15.75` (75.3% acc)
+
+Notes:
+- `-np 4` multiplies per-machine aggregate throughput by ~2.8x (plain) to ~3.2x (DFlash2 `Q4_0`, 44.88 t/s vs ~14.05 t/s plain `-np 1`) while keeping per-user decode at 14-15 t/s avg.
+- DFlash2 beat MTP on aggregate `agg_e2e` throughput at `-np 4` (+4.6% on `Q4_K_M`, +5.1% on `Q4_0`), but incurred higher burst `avg_ttft` (+348 ms on `Q4_K_M`, +264 ms on `Q4_0`).
+- `t8` (`0,2,4,6,8,10,12,14`) beat `t16` (`0-15`) slightly on `Q4_K_M` `-np 4` plain throughput (39.23 vs 38.95 t/s).
+- On `Q4_0` plain and MTP arms, `gk` hit EOS early (`pred=138` vs `160`, so `pred_tot=618` vs `640`).
+
 ## Notes
 
 - Going forward, standard benchmark suite covers 4 categories: general knowledge, RAG, creative writing, and coding.

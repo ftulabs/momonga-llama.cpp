@@ -1,10 +1,10 @@
 # Momonga llama.cpp - Experimental Findings Index
 
 This directory archives empirical findings, telemetry logs, profiling audits, and A/B benchmark
-evaluations conducted on edge acceleration platforms (NVIDIA Jetson AGX Xavier, Volta sm_72).
+evaluations conducted on Jetson AGX Xavier (Volta `sm_72`) and `amd64` GPU/CPU hosts.
 
-Every finding here represents measured facts on real hardware, following the measurement discipline
-defined in [AGENTS.md](../AGENTS.md) and synthesized in [OPTIMIZATION-GUIDE.md](../OPTIMIZATION-GUIDE.md).
+This is the single source of truth for all measured numbers, baselines, hardware specs, and
+experiment results. Rules and benchmarking conventions live in [AGENTS.md](../AGENTS.md).
 
 ---
 
@@ -58,18 +58,19 @@ Engineering record for upstream `audio.cpp` CUDA acceleration on Jetson AGX Xavi
 ### 6. [`lfm3-1.7b/`](lfm3-1.7b/) (Ampere + CPU Parity Checks & Production `x-67`)
 - **Report:** [lfm3-1.7b/2026-12-27-ampere-cpu-parity.md](lfm3-1.7b/2026-12-27-ampere-cpu-parity.md) (`LFM3-1.7B-Uncensored-AD-Q4_K_M.gguf` RTX 3050 Laptop `sm_86` parity vs stock, pure CPU i5-11400H, and production `x-67` i7-13700 Raptor Lake benchmarks).
 
-### 7. [`qwen3.5-4b/`](qwen3.5-4b/) (Production `x-67` CPU Benchmark & AVX-VNNI + DFlash2/MTP)
-- **Reports:** [qwen3.5-4b/2026-12-27-x67-cpu-bench.md](qwen3.5-4b/2026-12-27-x67-cpu-bench.md) (`Qwen3.5-4B-Q4_K_M.gguf` baseline on production `x-67` i7-13700 Raptor Lake, AVX2 + AVX-VNNI, no AVX-512) and [qwen3.5-4b/2026-12-27-x67-avxvnni-dflash2-mtp.md](qwen3.5-4b/2026-12-27-x67-avxvnni-dflash2-mtp.md) (native AVX-VNNI `Q4_0`/`Q4_K`/`Q5_K`/`Q6_K` 8x8 repack kernels + DFlash2/MTP speculative decoding: `Q4_0` `pp2048` `108.04 -> 168.01 t/s` `+55.5%`, `Q4_K_M` `pp512` `201.46 -> 226.20 t/s` `+12.3%`, `Q4_0` + DFlash2 `d2t98k-Q4_0` `n_max=3` `25.06-26.08 t/s` avg / `31.09 t/s` `gk1` peak at `n_max=7`, `ttft 218.7-184.3 ms`).
+### 7. [`qwen3.5-4b/`](qwen3.5-4b/) (Production `x-67` CPU Benchmark, AVX-VNNI & Speculative Decode)
+- **Reports:** [qwen3.5-4b/2026-12-27-x67-cpu-bench.md](qwen3.5-4b/2026-12-27-x67-cpu-bench.md) (baseline on production `x-67` i7-13700 Raptor Lake, AVX2 + AVX-VNNI, no AVX-512) and [qwen3.5-4b/2026-12-27-x67-avxvnni-dflash2-mtp.md](qwen3.5-4b/2026-12-27-x67-avxvnni-dflash2-mtp.md) (native AVX-VNNI `Q4_0`/`Q4_K`/`Q5_K`/`Q6_K` 8x8 repack kernels, DFlash2/MTP speculative decoding, coding prompts, `8 vs 16` P-core thread A/B, and concurrent `-np 4` 4-category burst A/B).
 
-### 8. Future Architectural Campaigns
-Future model investigations (e.g., dense architectures like Qwen 2.5 / 3.8 27B, DeepSeek MoE, Gemma, or multimodal models) should create their own subfolder under `findings/<model-architecture>/` following the template and guidelines in [OPTIMIZATION-GUIDE.md](../OPTIMIZATION-GUIDE.md).
+### 8. [`amd64/`](amd64/) & [`ternary-bonsai-8b/`](ternary-bonsai-8b/)
+- **Reports:** [amd64/2026-12-26-rtx3050-ampere-parity.md](amd64/2026-12-26-rtx3050-ampere-parity.md) (RTX 3050 Ampere parity check) and [ternary-bonsai-8b/2026-12-26-ternary-cpu-cuda.md](ternary-bonsai-8b/2026-12-26-ternary-cpu-cuda.md) (ternary CPU/CUDA evaluation).
+
+### 9. Future Architectural Campaigns
+Future model investigations should create a subfolder under `findings/<model-architecture>/` as `YYYY-MM-DD-<topic>.md`, following the rules in [AGENTS.md](../AGENTS.md).
 
 ---
 
 ## Cross-Model References
 
 - [references.md](references.md): Upstream and external repository comparisons, build recipes, and toolchain versions.
-- [../OPTIMIZATION-GUIDE.md](../OPTIMIZATION-GUIDE.md): The unified cross-architecture optimization playbook.
-- [../KNOWN-GOOD.md](../KNOWN-GOOD.md): The verified production configuration.
-- [../FINDINGS.md](../FINDINGS.md): Executive summary and chronological index.
-- [../AGENTS.md](../AGENTS.md): Operational rules, measurement discipline, and tool traps.
+- [../AGENTS.md](../AGENTS.md): Operational rules, build recipes, and benchmarking conventions.
+- [../runbest/README.md](../runbest/README.md): Verified launch scripts (no duplicated numbers).
