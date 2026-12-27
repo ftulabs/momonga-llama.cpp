@@ -7309,6 +7309,7 @@ void ggml_pq2_0_quant_act_q64p(const float * GGML_RESTRICT src1, int64_t ne10, i
 #endif
 }
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
 template <int MB>
 static void ggml_pq2_0_gemm_q64p_exact(int nb, float * GGML_RESTRICT s, size_t bs,
                                        const block_pq2_0x4 * GGML_RESTRICT b_all, int nc,
@@ -7362,6 +7363,7 @@ static void ggml_pq2_0_gemm_q64p_exact(int nb, float * GGML_RESTRICT s, size_t b
         }
     }
 }
+#endif
 
 void ggml_pq2_0_gemm_q64p(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
                           const int8_t * GGML_RESTRICT q64p, const float * GGML_RESTRICT dp, const float * GGML_RESTRICT sp,
@@ -7696,6 +7698,7 @@ static inline __m128i tl2_dot_block_4rows(const block_tl2_x4 * b, const tl2_act_
 }
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
 static inline void tl2_prepare_act_block_f32(const float * x, tl2_act_block * out) {
     float amax = 0.0f;
     for (int j = 0; j < 128; j++) {
@@ -7727,9 +7730,15 @@ static inline void tl2_prepare_act_block_f32(const float * x, tl2_act_block * ou
     out->tail_a[0] = qi[126];
     out->tail_a[1] = qi[127];
 }
+#endif
 
 size_t ggml_tl2_act_size(int64_t ne10, int64_t mb) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
     return (size_t) (ne10 / QK_PQ2_0) * (size_t) mb * sizeof(tl2_act_block) + 64;
+#else
+    UNUSED(ne10); UNUSED(mb);
+    return 0;
+#endif
 }
 
 void ggml_tl2_quant_act(const float * GGML_RESTRICT src1, int64_t ne10, int64_t nb11_f, int64_t mb, int ith, int nth, void * GGML_RESTRICT act_buf) {
@@ -7748,6 +7757,7 @@ void ggml_tl2_quant_act(const float * GGML_RESTRICT src1, int64_t ne10, int64_t 
 #endif
 }
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
 template <int T>
 static inline void tl2_dot_block_4rows_mt(const block_tl2_x4 * b, const tl2_act_block * acts_l, __m128i out[T]) {
     const __m512i zero = _mm512_setzero_si512();
@@ -7810,6 +7820,7 @@ static inline void tl2_dot_block_4rows_mt(const block_tl2_x4 * b, const tl2_act_
         out[t] = _mm_add_epi32(s128, _mm_loadu_si128((const __m128i *) row_tail));
     }
 }
+#endif
 
 void ggml_tl2_gemm_act(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT act_buf, int mb, int nc) {
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
