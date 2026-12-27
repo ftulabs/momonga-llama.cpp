@@ -5165,10 +5165,15 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         // disable for NUMA
         const bool disable_chunking = ggml_is_numa();
 
-        // 4x chunks per thread
+        // 4x chunks per thread by default; opt-in override for hybrid P+E load balancing
         const int64_t nr0 = ggml_nrows(op->src[0]);
+        static int chunk_scale = -1;
+        if (chunk_scale < 0) {
+            const char * e = getenv("GGML_CPU_REPACK_CHUNK_SCALE");
+            chunk_scale = (e && atoi(e) > 0) ? atoi(e) : 4;
+        }
 
-        int     nth_scaled  = nth * 4;
+        int     nth_scaled  = nth * chunk_scale;
         int64_t chunk_size0 = (nr0 + nth_scaled - 1) / nth_scaled;
         int64_t nchunk0     = (nr0 + chunk_size0 - 1) / chunk_size0;
 
@@ -5519,6 +5524,11 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             #endif
         }
     } else if (cur->type == GGML_TYPE_Q5_K) {
+        if (ggml_cpu_has_avx2() && ggml_cpu_has_avx_vnni() && !ggml_cpu_has_avx512()) {
+            if (cur->ne[1] % 8 == 0) {
+                return &q5_K_8x8_q8_K;
+            }
+        }
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 8 == 0) {
                 return &q5_K_8x8_q8_K;
@@ -5530,6 +5540,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q6_K) {
+        if (ggml_cpu_has_avx2() && ggml_cpu_has_avx_vnni() && !ggml_cpu_has_avx512()) {
+            // Skip vocab/lm_head (M=1 in prefill); non-repacked vec_dot streams faster for decode
+            if (cur->ne[1] % 8 == 0 && cur->ne[1] <= 65536) {
+                return &q6_K_8x8_q8_K;
+            }
+        }
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 8 == 0) {
                 return &q6_K_8x8_q8_K;

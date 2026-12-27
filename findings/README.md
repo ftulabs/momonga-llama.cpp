@@ -58,8 +58,8 @@ Engineering record for upstream `audio.cpp` CUDA acceleration on Jetson AGX Xavi
 ### 6. [`lfm3-1.7b/`](lfm3-1.7b/) (Ampere + CPU Parity Checks & Production `x-67`)
 - **Report:** [lfm3-1.7b/2026-12-27-ampere-cpu-parity.md](lfm3-1.7b/2026-12-27-ampere-cpu-parity.md) (`LFM3-1.7B-Uncensored-AD-Q4_K_M.gguf` RTX 3050 Laptop `sm_86` parity vs stock, pure CPU i5-11400H, and production `x-67` i7-13700 Raptor Lake benchmarks).
 
-### 7. [`qwen3.5-4b/`](qwen3.5-4b/) (Production `x-67` CPU Benchmark)
-- **Report:** [qwen3.5-4b/2026-12-27-x67-cpu-bench.md](qwen3.5-4b/2026-12-27-x67-cpu-bench.md) (`Qwen3.5-4B-Q4_K_M.gguf` on production `x-67` i7-13700 Raptor Lake, AVX2 + AVX-VNNI, no AVX-512).
+### 7. [`qwen3.5-4b/`](qwen3.5-4b/) (Production `x-67` CPU Benchmark & AVX-VNNI + DFlash2/MTP)
+- **Reports:** [qwen3.5-4b/2026-12-27-x67-cpu-bench.md](qwen3.5-4b/2026-12-27-x67-cpu-bench.md) (`Qwen3.5-4B-Q4_K_M.gguf` baseline on production `x-67` i7-13700 Raptor Lake, AVX2 + AVX-VNNI, no AVX-512) and [qwen3.5-4b/2026-12-27-x67-avxvnni-dflash2-mtp.md](qwen3.5-4b/2026-12-27-x67-avxvnni-dflash2-mtp.md) (native AVX-VNNI `Q4_0`/`Q4_K`/`Q5_K`/`Q6_K` 8x8 repack kernels + DFlash2/MTP speculative decoding: `Q4_0` `pp2048` `108.04 -> 168.01 t/s` `+55.5%`, `Q4_K_M` `pp512` `201.46 -> 226.20 t/s` `+12.3%`, `Q4_0` + DFlash2 `d2t98k-Q4_0` `n_max=3` `25.06-26.08 t/s` avg / `31.09 t/s` `gk1` peak at `n_max=7`, `ttft 218.7-184.3 ms`).
 
 ### 8. Future Architectural Campaigns
 Future model investigations (e.g., dense architectures like Qwen 2.5 / 3.8 27B, DeepSeek MoE, Gemma, or multimodal models) should create their own subfolder under `findings/<model-architecture>/` following the template and guidelines in [OPTIMIZATION-GUIDE.md](../OPTIMIZATION-GUIDE.md).

@@ -3306,6 +3306,15 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+static int ggml_cpu_op_time_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * e = getenv("GGML_CPU_OP_TIME");
+        enabled = (e && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+    }
+    return enabled;
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3334,6 +3343,22 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    const int op_time = (state->ith == 0) && ggml_cpu_op_time_enabled();
+    int64_t op_us[GGML_OP_COUNT];
+    int64_t op_cnt[GGML_OP_COUNT];
+    int64_t mm_us[GGML_TYPE_COUNT];
+    int64_t mm_cnt[GGML_TYPE_COUNT];
+    int64_t mm_bytes[GGML_TYPE_COUNT];
+    int64_t t_graph0 = 0;
+    if (op_time) {
+        memset(op_us, 0, sizeof(op_us));
+        memset(op_cnt, 0, sizeof(op_cnt));
+        memset(mm_us, 0, sizeof(mm_us));
+        memset(mm_cnt, 0, sizeof(mm_cnt));
+        memset(mm_bytes, 0, sizeof(mm_bytes));
+        t_graph0 = ggml_time_us();
+    }
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3346,6 +3371,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+        int64_t t0 = op_time ? ggml_time_us() : 0;
+
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
@@ -3353,6 +3380,20 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
+        }
+
+        if (op_time) {
+            const int64_t dt = ggml_time_us() - t0;
+            op_us[node->op] += dt;
+            op_cnt[node->op] += 1;
+            if (node->op == GGML_OP_MUL_MAT && node->src[0]) {
+                const enum ggml_type st = node->src[0]->type;
+                if ((unsigned)st < GGML_TYPE_COUNT) {
+                    mm_us[st] += dt;
+                    mm_cnt[st] += 1;
+                    mm_bytes[st] += ggml_nbytes(node->src[0]);
+                }
+            }
         }
 
         if (state->ith == 0 && cplan->abort_callback &&
@@ -3363,6 +3404,30 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
+        }
+    }
+
+    if (op_time && cgraph->n_nodes >= 50) {
+        const int64_t tot_us = ggml_time_us() - t_graph0;
+        static int g_idx = 0;
+        g_idx++;
+        if (g_idx <= 3 || g_idx % 20 == 0) {
+            fprintf(stderr, "\n[CPU_OP_TIME g=%d nodes=%d total=%.2f ms]\n", g_idx, cgraph->n_nodes, tot_us / 1000.0);
+            for (int op = 0; op < GGML_OP_COUNT; op++) {
+                if (op_cnt[op] > 0 && op_us[op] >= 100) {
+                    fprintf(stderr, "  op %-20s cnt=%4lld  %7.2f ms (%5.1f%%)\n",
+                        ggml_op_name((enum ggml_op)op), (long long)op_cnt[op],
+                        op_us[op] / 1000.0, 100.0 * op_us[op] / (tot_us ? tot_us : 1));
+                }
+            }
+            for (int st = 0; st < GGML_TYPE_COUNT; st++) {
+                if (mm_cnt[st] > 0) {
+                    fprintf(stderr, "  mm %-8s cnt=%4lld  %7.2f ms  w=%.1f MB  eff_bw=%.2f GB/s\n",
+                        ggml_type_name((enum ggml_type)st), (long long)mm_cnt[st],
+                        mm_us[st] / 1000.0, mm_bytes[st] / 1e6,
+                        mm_us[st] > 0 ? (mm_bytes[st] / 1e3) / mm_us[st] : 0.0);
+                }
+            }
         }
     }
 
