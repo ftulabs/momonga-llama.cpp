@@ -13,7 +13,7 @@
 #   - Encoder models require n_ubatch >= n_tokens; UB=8192 and NP=1 prevent
 #     n_ubatch assertion failures and preserve full 8192 context per pair
 #   - Q8_0 preserves ranking calibration and maximizes sm_72 prefill throughput
-#   - Measured 12-doc / 10,688-token rerank: 2.83s (3,776 tok/s) vs 17.0s on zerank-2
+#   - Fast encoder reranker alternative to zerank-2 (see findings/ for measurements)
 #
 # Usage:
 #   ./run-bge-reranker-v2-m3.sh              # Run with default context (8192) on port 8012

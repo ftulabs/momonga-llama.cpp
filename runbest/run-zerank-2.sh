@@ -15,7 +15,7 @@
 #   - Flash Attention with Volta sm_72 Tensor Core MMA instructions enabled
 #   - ZeroEntropy ChatML query/document auto-formatting
 #   - Calibrated sigmoid probability scoring: sigma(logit / 5.0)
-#   - Throughput: 177.87 ms/doc, 223.7 tok/s, 7.80 Tokens/Joule (ServerBench)
+#   - See findings/zerank-2/ for measured latency, throughput, and energy numbers
 #
 # Usage:
 #   ./run-zerank-2.sh              # Run with default context (8192) on port 8012

@@ -16,7 +16,7 @@
 #   - Q8_0 KV cache precision (-ctk q8_0 -ctv q8_0) for lossless long-range attention
 #   - MoE expert GPU offloading (-ncmoe 0, -ngl 99)
 #   - Decoupled prefill ubatch (-ub 1024, -b 2048) delivering 215+ tok/s prefill
-#   - Flat steady-state autoregressive decode at 27.86 - 28.7 tok/s
+#   - Flat steady-state autoregressive decode (see findings/cyber-tiel-qwen35moe/)
 #   - Multimodal vision support via /v1/chat/completions with image inputs
 #
 # Usage:

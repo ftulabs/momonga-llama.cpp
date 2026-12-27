@@ -1,12 +1,12 @@
 # momonga-llama.cpp
 
 A fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) carrying CUDA MoE/hybrid
-optimizations (Volta `sm_72` guarded cleanly for `amd64` GPUs), speculative decoding (MTP,
-DFlash2), and TokenGate long-context prefill.
+optimizations (Volta `sm_72` guarded cleanly for `amd64` GPUs), x86-64 AVX-VNNI repack kernels,
+speculative decoding (MTP, DFlash2), and TokenGate long-context prefill.
 
-**All rules, current state, verified numbers, build recipes, hardware quirks, and the ternary
-(`PrismML` / `bitnet.cpp`) roadmap live in [AGENTS.md](AGENTS.md).** Historical dated experiment
-reports are archived in [findings/](findings/).
+- Rules, build recipes, and benchmarking conventions: [AGENTS.md](AGENTS.md)
+- All measurements, baselines, hardware specs, and experiment results: [findings/](findings/)
+- Verified launch scripts: [runbest/](runbest/)
 
 ## Quick Build
 

@@ -14,3 +14,11 @@ repos:
   hooks:
   -   id: flake8
       additional_dependencies: [flake8-no-print]
+- repo: local
+  hooks:
+  - id: no-upstream-ci
+    name: Reject upstream .github/workflows CI files
+    entry: bash -c 'if [ -d .github/workflows ] && [ -n "$(ls -A .github/workflows 2>/dev/null)" ]; then echo "ERROR: .github/workflows must be removed (see docs/momonga-git-workflow.md)" >&2; exit 1; fi'
+    language: system
+    pass_filenames: false
+    always_run: true

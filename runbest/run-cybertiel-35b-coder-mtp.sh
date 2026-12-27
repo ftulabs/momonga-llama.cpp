@@ -15,8 +15,8 @@
 #   - TokenGate auto-spanning with FlashAttention approximation (--tokengate-fa)
 #   - MoE MMQ prefill enablement with average tokens-per-expert tile geometry
 #   - Host flag -bs (--backend-sampling) offloading sampler to GPU
-#   - Steady-state decode: 47.5 - 48.4 tok/s (median 43.97 tok/s, NPRED=600)
-#   - Long-context prefill: 2,070 tok/s at 9.6k tokens (TTFT 4.79s vs 53.3s baseline, 11x faster)
+#   - Steady-state speculative MTP decode and long-context TokenGate prefill
+#   - See findings/cyber-tiel-qwen35moe/ for all measured numbers
 #
 # Usage:
 #   ./run-cybertiel-35b-coder-mtp.sh              # Default 32k context on port 8080

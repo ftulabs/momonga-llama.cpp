@@ -1,12 +1,11 @@
 #!/bin/bash
-# Launch the known-good configuration (see ../KNOWN-GOOD.md).
-#   ./run-best.sh          full 262144 context (slow load, ~34.5 tok/s)
-#   ./run-best.sh 32768    smaller context, same decode speed, faster load
+# Launch the default Jetson AGX Xavier configuration (Cyber-Tiel-Coder-35B-A3B).
+#   ./run-best.sh          full 262144 context
+#   ./run-best.sh 32768    smaller context, faster load
 #
-# Prefill: TokenGate with decoupled prefill ubatch (TG_UBATCH=1024), FA approximation (--tokengate-fa)
-# and auto-spanning achieves 2,025 - 2,070 tok/s on long contexts, collapsing TTFT to 4.8s at 9.6k and 11.1s at 22.1k.
-# Speculative decode runs at steady-state 47.5 - 48.4 tok/s (43.97 tok/s median NPRED=600) with 0.968-0.975 acceptance and 5.5-5.7 mean length.
-# Graphs are warmed up on startup to eliminate the 4.97s cold capture tax.
+# Optimizes for long-context prefill (TokenGate with decoupled ubatch and --tokengate-fa)
+# and speculative MTP decode. Graphs are warmed up on startup to avoid cold capture latency.
+# See findings/cyber-tiel-qwen35moe/ for all measured numbers and history.
 set -euo pipefail
 
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

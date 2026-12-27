@@ -1,26 +1,27 @@
-# Verified Best Run Scripts (Jetson AGX Xavier)
+# Verified Best Run Scripts
 
-This directory (`runbest/`) contains turnkey, self-contained, hardware-tuned launch scripts for each model and task profile available on the NVIDIA Jetson AGX Xavier (30 GB unified memory, sm_72 Volta).
+This directory (`runbest/`) contains turnkey, hardware-tuned launch scripts for Jetson AGX Xavier (`sm_72` Volta) and `amd64` AVX-VNNI CPU hosts.
 
-Each script embeds verified hardware flags discovered and validated through empirical profiling (A/B testing, nsys/ncu traces, ServerBench latency-qualified scoring).
+All measured numbers, baselines, and experiment results live in [`../findings/`](../findings/) only.
 
 ---
 
 ## 1. Quick Reference & Port Matrix
 
-| Script | Default Port | Model Arch | Quant / File | Task Profile | Headline Measured Performance |
+| Script | Default Port | Model Arch | Quant / File | Task Profile | Findings |
 |---|---|---|---|---|---|
-| [`run-bge-reranker-v2-m3.sh`](run-bge-reranker-v2-m3.sh) | `8012` | XLM-RoBERTa 568M | Q8_0 (636 MB) | Encoder Reranker (Default) | **2.83s** for 12 docs / 10,688 tok (**3,776 tok/s**) |
-| [`run-zerank-2.sh`](run-zerank-2.sh) | `8012` | Qwen3 4.0B Causal | Q8_0 (4.28 GB) | Generative Reranker | **177.87 ms/doc**, 223.7 tok/s, 7.80 tok/J |
-| [`run-cybertiel-35b-coder-mtp.sh`](run-cybertiel-35b-coder-mtp.sh) | `8080` | MoE 35B A3B + Vision | IQ4_XS hybrid (18.1 GB) | Speculative MTP Coder | **43.97 tok/s** decode (48 tok/s tg_3s), 2,070 tok/s prefill |
-| [`run-cybertiel-35b-120k.sh`](run-cybertiel-35b-120k.sh) | `8800` | MoE 35B A3B + LoRA + Vision | Q4_K_M (20.5 GB) | 120k Context Production Chat | **27.86 - 28.7 tok/s** flat decode, 215+ tok/s prefill |
-| [`run-qwen36-35b-a3b.sh`](run-qwen36-35b-a3b.sh) | `8081` | Qwen 3.6 35B MoE + Vision | IQ4_XS (17.2 GB) | General MoE Chat | ~34.5 tok/s decode, TokenGate long-context |
-| [`run-qwen38-27b.sh`](run-qwen38-27b.sh) | `8083` | Qwen 3.8 27B Dense | Q4_K_M (18.5 GB) | Dense Coder (64 layers) | Full GPU offloading, 0 graph reallocs |
-| [`run-deepseek-v4-9b.sh`](run-deepseek-v4-9b.sh) | `8084` | Qwen 3.5 9B Dense | Q8_0 (9.79 GB) | High-Precision Reasoning | Full Q8_0 lossless weights, 16k context |
-| [`run-spark-4b.sh`](run-spark-4b.sh) | `8085` | Spark 4.0B Dense | Q8_0 (4.38 GB) | Ultra-Fast Edge LLM | Sub-80ms decode latency, <5 GB VRAM |
-| [`run-embeddinggemma-2.sh`](run-embeddinggemma-2.sh) | `8086` | EmbeddingGemma-2 + Vision | Q8_0 (310 MB) | Multimodal Embedding | Text + image vector search (/v1/embeddings) |
-| [`run-k2-horizon-4b.sh`](run-k2-horizon-4b.sh) | `8087` | K2-Horizon Dense 5.06B | Q4_K_M (2.93 GiB) | Fast Dense LLM (`f16` KV) | **30.61 tok/s** decode, **771.7 tok/s** prefill (`pp2048`) |
-| [`run-qwen4-35b-a3b.sh`](run-qwen4-35b-a3b.sh) | `8088` | Qwen4 35B A3B (`qwen4exp`) + LoRA + Vision | Q4_K_M (38.54 GB, 14.08 GB lazy) | Hybrid GDN+QSA Multimodal Chat (`f16` KV) | **21.73 tok/s** decode (`T=0`), **21.25 tok/s** (`T=0.25`), **374-391 tok/s** prefill (`25.7+ tok/s` code w/ `MTP=1`) |
+| [`run-bge-reranker-v2-m3.sh`](run-bge-reranker-v2-m3.sh) | `8012` | XLM-RoBERTa 568M | Q8_0 | Encoder Reranker (Default) | See `findings/` |
+| [`run-zerank-2.sh`](run-zerank-2.sh) | `8012` | Qwen3 4.0B Causal | Q8_0 | Generative Reranker | See `findings/zerank-2/` |
+| [`run-cybertiel-35b-coder-mtp.sh`](run-cybertiel-35b-coder-mtp.sh) | `8080` | MoE 35B A3B + Vision | IQ4_XS hybrid | Speculative MTP Coder | See `findings/cyber-tiel-qwen35moe/` |
+| [`run-cybertiel-35b-120k.sh`](run-cybertiel-35b-120k.sh) | `8800` | MoE 35B A3B + LoRA + Vision | Q4_K_M | 120k Context Production Chat | See `findings/cyber-tiel-qwen35moe/` |
+| [`run-qwen36-35b-a3b.sh`](run-qwen36-35b-a3b.sh) | `8081` | Qwen 3.6 35B MoE + Vision | IQ4_XS | General MoE Chat | See `findings/cyber-tiel-qwen35moe/` |
+| [`run-qwen38-27b.sh`](run-qwen38-27b.sh) | `8083` | Qwen 3.8 27B Dense | Q4_K_M | Dense Coder (64 layers) | See `findings/` |
+| [`run-deepseek-v4-9b.sh`](run-deepseek-v4-9b.sh) | `8084` | Qwen 3.5 9B Dense | Q8_0 | High-Precision Reasoning | See `findings/` |
+| [`run-spark-4b.sh`](run-spark-4b.sh) | `8085` | Spark 4.0B Dense | Q8_0 | Ultra-Fast Edge LLM | See `findings/` |
+| [`run-embeddinggemma-2.sh`](run-embeddinggemma-2.sh) | `8086` | EmbeddingGemma-2 + Vision | Q8_0 | Multimodal Embedding | See `findings/` |
+| [`run-k2-horizon-4b.sh`](run-k2-horizon-4b.sh) | `8087` | K2-Horizon Dense 5.06B | Q4_K_M | Fast Dense LLM (`f16` KV) | See `findings/k2-horizon/` |
+| [`run-qwen4-35b-a3b.sh`](run-qwen4-35b-a3b.sh) | `8088` | Qwen4 35B A3B (`qwen4exp`) + LoRA + Vision | Q4_K_M | Hybrid GDN+QSA Multimodal Chat (`f16` KV) | See `findings/qwen4-35b-a3b/` |
+| [`run-qwen35-4b-cpu.sh`](run-qwen35-4b-cpu.sh) | `8080` | Qwen3.5 4B (x86 AVX-VNNI CPU) | Q4_0 / Q4_K_M + DFlash2 or MTP | Unified Single-User & Swarm (`-np 4`, P-cores, `q8_0` KV) | See `findings/qwen3.5-4b/` |
 
 To list all available runners in terminal:
 ```bash
@@ -200,9 +201,9 @@ All scripts adhere to a uniform, robust convention:
 - **Architecture:** Dense 36-layer `k2-horizon` (5.06B params, GQA 32/8, grouped RMSNorm `n_groups=2`, 250k vocab).
 - **Hardware Enhancements:**
   - Grouped RMSNorm + weight multiply fusion in `src/models/k2-horizon.cpp` and `RMS_NORM+MUL+ADD` fusion in `norm.cu`/`ggml-cuda.cu`.
-  - Vectorized 4-warp `dequantize_block_q4_K<half>`, Volta deep-K `cublasGemmEx ALGO4/5/6`, direct `src1` `f16` cache, `float4` contiguous GLU, and compact `rope.cu` `block_y` (`+44.8%` `pp2048` -> `771.66 tok/s`, `672.2 tok/s` server prefill).
-  - Volta `sm_72` dense `Q4_K` MMVQ unfused `nwarps=1, rpb=4` (`97.7-98.9 GB/s` on `ffn_gate/up`), `Q6_K` `small_k` (`64` regs, `16` blocks/SM), PR `#32004`, PR `#29796` redundant sync skip, and direct `src1` `q8_1` cache (`30.61 tok/s` standalone decode, `29.60 tok/s` server `-t 2 -tb 2 -bs` median).
-  - Native `f16` KV cache outperforms `q8_0` across all depths `0..16384` (`17.55` vs coalesced PR `#30792` `14.06 tok/s` at 16k).
+  - Vectorized 4-warp `dequantize_block_q4_K<half>`, Volta deep-K `cublasGemmEx ALGO4/5/6`, direct `src1` `f16` cache, `float4` contiguous GLU, and compact `rope.cu` `block_y`.
+  - Volta `sm_72` dense `Q4_K` MMVQ unfused `nwarps=1, rpb=4`, `Q6_K` `small_k`, PR `#32004`, PR `#29796` redundant sync skip, and direct `src1` `q8_1` cache.
+  - Native `f16` KV cache outperforms `q8_0` across tested depths (see `findings/k2-horizon/`).
   - GPU backend sampling (`-bs`) + `-t 2 -tb 2` thread pinning.
 - **Test Request:**
   ```bash
@@ -221,12 +222,12 @@ All scripts adhere to a uniform, robust convention:
   - Auto CPU-mmap lazy-loading for PLE table on unified-memory iGPU (`src/llama-model.cpp`).
   - QSA sparse `kv_rows` FlashAttention enabled on Volta `sm_72` (`fattn.cu`, `fattn-tile.cuh`, `fattn-mma-f16.cuh`).
   - BF16 direct depthwise conv enabled on CUDA (`conv2d-dw.cu`, `ggml-cuda.cu`).
-  - Coalesced 1-thread-per-row small-K MMVF for `output.weight.lora_b` (`K=8, N=248320`, `2.05 ms -> <0.1 ms`, `mmvf.cu`).
-  - Volta MoE unfusion (`Q4_K`/`Q5_K`/`Q6_K` in `fusion.cu`) + selective `halve_iters` (`mmvq.cu`: `21.73 tok/s` `T=0`, `21.25 tok/s` `T=0.25`, `20.43 tok/s` at 12.9k ctx).
-  - `vec4` `dsv4-hc.cu` (`108-112 GB/s`), `vec4` `moe-weighted-reduction.cu` (`112 GB/s`), and 2D super-tiled `concat_copy_slice_transpose_01` (`concat.cu`).
-  - Volta FP16 Tensor Core WMMA MoE v3 (`mmq-volta-wmma.cuh`, `Q4_K >= 24`, `Q5_K >= 32`) + Volta FP16 GDN `gdn_single_volta<32, 32>` (`1.74x`, `gated-delta-net-mma.cu`) -> `374.2-391.3 tok/s` prefill through `13.7k` tokens (`+77%` vs QSA baseline).
-  - `MUL_MAT_ID` `q8_1` activation cache & eager `cuBLAS` handle init at `ggml_backend_cuda_init` (`ggml-cuda.cu`), eliminating the `5.41s` cold first-prompt `cudaFree` stall.
-  - `-t 4 -tb 4 --poll 50 -ub 2048 -b 2048` (optional coding `MTP=1` defaults to `-ctk q8_0 -ctv q8_0 -ub 1024 -b 1024 -n-max 2 -p-min 0.50` w/ `draft-vocab-32k.json`: `25.71 tok/s` median / `27.20` peak on code at `0.890` acc, `21.04` on prose).
+  - Coalesced 1-thread-per-row small-K MMVF for `output.weight.lora_b` (`mmvf.cu`).
+  - Volta MoE unfusion (`Q4_K`/`Q5_K`/`Q6_K` in `fusion.cu`) + selective `halve_iters` (`mmvq.cu`).
+  - `vec4` `dsv4-hc.cu`, `vec4` `moe-weighted-reduction.cu`, and 2D super-tiled `concat_copy_slice_transpose_01` (`concat.cu`).
+  - Volta FP16 Tensor Core WMMA MoE v3 (`mmq-volta-wmma.cuh`) + Volta FP16 GDN `gdn_single_volta<32, 32>` (`gated-delta-net-mma.cu`).
+  - `MUL_MAT_ID` `q8_1` activation cache & eager `cuBLAS` handle init at `ggml_backend_cuda_init` (`ggml-cuda.cu`).
+  - `-t 4 -tb 4 --poll 50 -ub 2048 -b 2048` (optional coding `MTP=1` defaults to `-ctk q8_0 -ctv q8_0 -ub 1024 -b 1024 -n-max 2 -p-min 0.50` w/ `draft-vocab-32k.json`). See `findings/qwen4-35b-a3b/` for all measurements.
 - **Test Request:**
   ```bash
   curl -s -X POST http://127.0.0.1:8088/completion \

@@ -13,11 +13,9 @@
 #   - Grouped RMSNorm + weight multiply fusion in src/models/k2-horizon.cpp + RMS_NORM+MUL+ADD fusion
 #   - Vectorized 4-warp dequantize_block_q4_K<half> + direct src1 cache + f32x4 GLU + compact RoPE
 #   - Volta sm_72 deep-K cublasGemmEx ALGO4/5/6 + PR #29796 redundant sync skip + PR #30792 coalesced q8_0 KV tile loader
-#   - Volta sm_72 dense Q4_K MMVQ (unfused, nwarps=1 rpb=4 -> 97.7 GB/s), Q6_K small_k (64 regs), q8_1 cache
-#   - Decode: 30.61 tok/s standalone (+34.8% vs 22.71 baseline), 29.60 tok/s server median (-t 2 -tb 2 -bs)
-#   - Prefill: 771.66 tok/s at pp2048 (-ub 2048 -b 2048, +44.8%), 729.59 tok/s at pp512 (-ub 1024, +35.8%)
+#   - Volta sm_72 dense Q4_K MMVQ (unfused, nwarps=1 rpb=4), Q6_K small_k, q8_1 cache
+#   - See findings/k2-horizon/ for measured decode, prefill, and PPL numbers
 #   - Native f16 KV cache (-ctk f16 -ctv f16): strictly faster than q8_0 at all depths
-#     (17.55 vs 14.06 tok/s at d=16384; q8_0 KV boosted +30.9% from 10.74 via coalesced fattn-tile)
 #   - Host flag -bs (--backend-sampling) offloads 250k-vocab sampling to GPU
 #
 # Usage:

@@ -16,7 +16,7 @@
 #   - MoE MMQ prefill enablement
 #   - LoRA fine-tuning adapter loaded
 #   - Multimodal Vision Projector enabled
-#   - Throughput: ~34.5 tok/s decode, 2,000+ tok/s long-context prefill
+#   - See findings/cyber-tiel-qwen35moe/ for measured throughput numbers
 #
 # Usage:
 #   ./run-qwen36-35b-a3b.sh              # Run with default 32k context on port 8081
